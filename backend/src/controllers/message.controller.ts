@@ -1,13 +1,14 @@
 import { Request, Response } from 'express';
 import { MessageService } from '../services/message.service';
-import { WhatsAppService } from '../integrations/whatsapp.service';
+import { MediaService } from '../services/media.service';
+import { AppError } from '../utils/AppError';
 import { z } from 'zod';
 import { db } from '../database';
 import { customers } from '../database/schema';
 import { like, or, isNull, and } from 'drizzle-orm';
 
 const messageService = new MessageService();
-const whatsAppService = new WhatsAppService();
+const mediaService = new MediaService();
 
 export class MessageController {
   async listConversations(req: Request, res: Response) {
@@ -37,6 +38,45 @@ export class MessageController {
     const result = await messageService.sendMessage(to, content, req.user!.id, customerId);
 
     return res.json(result);
+  }
+
+  /** POST /messages/send-media (multipart: file + to, kind, caption?, customerId?) */
+  async sendMedia(req: Request, res: Response) {
+    const { to, kind, caption, customerId } = z.object({
+      to: z.string().min(10, 'Número de telefone inválido'),
+      kind: z.enum(['image', 'audio'], { errorMap: () => ({ message: 'Tipo de mídia inválido' }) }),
+      caption: z.string().max(1024, 'Legenda muito longa (máx. 1024 caracteres)').optional().nullable(),
+      customerId: z.string().uuid().optional().nullable(),
+    }).parse(req.body);
+
+    const file = req.file;
+    if (!file || !file.buffer?.length) throw new AppError('Arquivo não enviado', 400);
+
+    const result = await messageService.sendMedia({
+      to, kind, caption, customerId,
+      buffer: file.buffer,
+      mimeType: file.mimetype,
+      userId: req.user!.id,
+    });
+    return res.status(201).json(result);
+  }
+
+  /** POST /messages/:id/resend-media — reenvia mídia que falhou, a partir da cópia guardada. */
+  async resendMedia(req: Request, res: Response) {
+    const { id } = z.object({ id: z.string().uuid('Mensagem inválida') }).parse(req.params);
+    const result = await messageService.resendMedia(id, req.user!.id);
+    return res.json(result);
+  }
+
+  /** GET /messages/window/:phone — janela de 24h para mensagem livre. */
+  async getWindow(req: Request, res: Response) {
+    const { phone } = z.object({ phone: z.string().min(10, 'Telefone inválido') }).parse(req.params);
+    return res.json(await messageService.getConversationWindow(phone));
+  }
+
+  /** GET /messages/media-usage — espaço ocupado pelas mídias (admin). */
+  async getMediaUsage(req: Request, res: Response) {
+    return res.json(await mediaService.usage());
   }
 
   async updateCRM(req: Request, res: Response) {
@@ -106,10 +146,11 @@ export class MessageController {
     }
 
     try {
-      const { buffer, mimeType } = await whatsAppService.downloadMedia(mediaId);
-      console.log(`[proxyMedia] ✓ mediaId=${mediaId} mimeType=${mimeType} bytes=${buffer.length}`);
+      // Cópia guardada primeiro; se não houver, Meta (e arquiva na hora)
+      const { buffer, mimeType, source } = await mediaService.getForDisplay(mediaId);
+      console.log(`[proxyMedia] ✓ mediaId=${mediaId} source=${source} mimeType=${mimeType} bytes=${buffer.length}`);
       res.set('Content-Type', mimeType);
-      res.set('Cache-Control', 'private, max-age=3600');
+      res.set('Cache-Control', source === 'storage' ? 'private, max-age=86400' : 'private, max-age=3600');
       res.set('Content-Length', String(buffer.length));
       return res.send(buffer);
     } catch (err: any) {

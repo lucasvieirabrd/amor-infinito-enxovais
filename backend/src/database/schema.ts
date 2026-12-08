@@ -177,6 +177,19 @@ export const conversations = mysqlTable('conversations', {
 // Chegadas via anúncio Click-to-WhatsApp (referral da Meta). Uma linha por chegada.
 // is_first_touch = 1 marca a origem do contato; a unicidade por telefone é garantida
 // no banco pela coluna gerada first_touch_phone + UNIQUE (não mapeada aqui).
+// Cópia das mídias de WhatsApp (enviadas e recebidas) — a Meta só guarda ~30 dias.
+// `data` (LONGBLOB) fica de fora de propósito: lido/gravado só por SQL cru no
+// MessageMediaRepository, para nenhum SELECT carregar binário sem querer.
+export const messageMedia = mysqlTable('message_media', {
+  id: varchar('id', { length: 36 }).primaryKey(),
+  messageId: varchar('message_id', { length: 36 }).notNull(),
+  mediaId: varchar('media_id', { length: 255 }).notNull().unique(),
+  mimeType: varchar('mime_type', { length: 100 }).notNull(),
+  sizeBytes: int('size_bytes').notNull(),
+  createdAt: datetime('created_at').notNull().default(sql`CURRENT_TIMESTAMP`),
+  deletedAt: datetime('deleted_at'),
+});
+
 export const adReferrals = mysqlTable('ad_referrals', {
   id: varchar('id', { length: 36 }).primaryKey(),
   phone: varchar('phone', { length: 20 }).notNull(),

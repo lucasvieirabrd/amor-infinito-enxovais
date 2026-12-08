@@ -295,6 +295,41 @@ export class MessageRepository {
     };
   }
 
+  /**
+   * Última mensagem RECEBIDA do contato (base da janela de 24h da Meta).
+   * Considera também mensagens de conversas excluídas (a janela é da Meta, não da tela).
+   * Lido pelo mesmo driver que gravou o `timestamp`, então o instante volta correto
+   * independentemente do fuso — a comparação com "agora" é feita no service.
+   */
+  async getLastInboundAt(phone: string): Promise<Date | null> {
+    const digits = phone.replace(/\D/g, '');
+    const variants = [...new Set([digits, digits.startsWith('55') ? digits.slice(2) : `55${digits}`])];
+    const [row] = await db
+      .select({ last: sql<Date | null>`MAX(${messages.timestamp})`.mapWith(messages.timestamp) })
+      .from(messages)
+      .where(and(eq(messages.direction, 'inbound'), or(...variants.map(v => eq(messages.fromPhone, v)))));
+    const last = row?.last ?? null;
+    return last instanceof Date && !isNaN(last.getTime()) ? last : null;
+  }
+
+  async findById(id: string) {
+    const [row] = await db.select().from(messages).where(eq(messages.id, id)).limit(1);
+    return row ?? null;
+  }
+
+  async updateResent(id: string, data: { metaMessageId: string | null; mediaId: string; sentByUserId: string }) {
+    await db.update(messages).set({
+      metaMessageId: data.metaMessageId,
+      mediaId: data.mediaId,
+      sentByUserId: data.sentByUserId,
+      status: 'sent',
+      errorCode: null,
+      errorMessage: null,
+      timestamp: new Date(),
+      updatedAt: new Date(),
+    }).where(eq(messages.id, id));
+  }
+
   async listChatHistory(phone: string, page: number, limit: number) {
     const offset = (page - 1) * limit;
 

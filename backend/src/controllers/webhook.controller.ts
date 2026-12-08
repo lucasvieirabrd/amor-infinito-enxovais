@@ -3,7 +3,8 @@ import { MessageRepository } from '../repositories/message.repository';
 import { CustomerRepository } from '../repositories/customer.repository';
 import { WhatsAppService } from '../integrations/whatsapp.service';
 import { AdReferralService } from '../services/ad-referral.service';
-import { notifyNewMessage } from '../websocket';
+import { MediaService } from '../services/media.service';
+import { notifyNewMessage, notifyMessageStatus } from '../websocket';
 import { normalizePhone } from '../utils/normalizePhone';
 import { db } from '../database';
 import { settings } from '../database/schema';
@@ -16,6 +17,7 @@ const messageRepository = new MessageRepository();
 const customerRepository = new CustomerRepository();
 const whatsAppService = new WhatsAppService();
 const adReferralService = new AdReferralService();
+const mediaService = new MediaService();
 
 // ─── PIX intent detection ─────────────────────────────────────────────────────
 
@@ -130,6 +132,12 @@ export class WebhookController {
           throw err;
         }
 
+        // Cópia da mídia recebida (a Meta só guarda ~30 dias). Em segundo plano, sem
+        // atrasar o 200 para a Meta; se falhar, o cron ou a abertura na tela tentam de novo.
+        if (mediaId) {
+          void mediaService.archiveInbound(id, mediaId, messageData.type);
+        }
+
         // Origem por anúncio (Click-to-WhatsApp): o referral só vem na 1ª mensagem após o clique.
         if (msg.referral) {
           try {
@@ -228,6 +236,7 @@ export class WebhookController {
         }
 
         await messageRepository.updateStatus(metaMessageId, status, errorCode, errorMessage);
+        notifyMessageStatus({ metaMessageId, status });
         console.log(`[WEBHOOK] Status da mensagem ${metaMessageId} atualizado para ${status}`);
       }
 

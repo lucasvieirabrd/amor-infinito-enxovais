@@ -1,11 +1,13 @@
 import cron from 'node-cron';
 import { BillingService } from '../services/billing.service';
 import { PayableService } from '../services/payable.service';
+import { MediaService } from '../services/media.service';
 import { db } from '../database';
 import { sql } from 'drizzle-orm';
 
 const billingService = new BillingService();
 const payableService = new PayableService();
+const mediaService = new MediaService();
 
 /**
  * Agendamento de tarefas automáticas.
@@ -87,4 +89,15 @@ export function setupCronJobs() {
   // Reset mensal "Pago" → "none" DESATIVADO: o quadro Cobrança do Kanban agora mostra
   // só quem foi para Pago nos últimos 7 dias (conversations.tag_changed_at); os mais
   // antigos saem do quadro sozinhos e continuam na lista/busca com a tag Pago.
+
+  // A cada 15 min: guarda a cópia das mídias recebidas cujo download falhou na chegada
+  cron.schedule('*/15 * * * *', async () => {
+    try {
+      await mediaService.retryPendingArchives();
+    } catch (error: any) {
+      console.error('[CRON] Erro na retentativa de arquivamento de mídias:', error.message);
+    }
+  }, {
+    timezone: 'America/Sao_Paulo'
+  });
 }

@@ -6,11 +6,13 @@ import {
   FiSearch, FiSend, FiCheck, FiCheckCircle, FiTag, FiX, FiPlus, FiTrash2,
   FiMessageSquare, FiArrowUp, FiArrowDown, FiList, FiGrid,
   FiFile, FiDownload, FiVolume2, FiVideo, FiImage, FiZap, FiClock, FiUserPlus,
+  FiAlertCircle, FiRefreshCw, FiHardDrive,
 } from 'react-icons/fi';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '../../components/ui';
 import { formatInTimeZone } from 'date-fns-tz';
 import { useAuth } from '../../hooks/useAuth';
+import { ChatComposer, formatBytes } from './ChatComposer';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -57,8 +59,34 @@ interface Message {
   mediaId?: string | null;
   mediaFilename?: string | null;
   direction: 'inbound' | 'outbound';
-  status: 'sent' | 'delivered' | 'read' | 'received';
+  status: 'sent' | 'delivered' | 'read' | 'received' | 'failed';
+  errorCode?: string | null;
+  errorMessage?: string | null;
   timestamp: string;
+}
+
+/** Mídia sendo enviada (ainda não está no histórico do servidor). */
+interface PendingMedia {
+  tempId: string;
+  phone: string;
+  kind: 'image' | 'audio';
+  blob: Blob;
+  previewUrl: string;
+  caption: string;
+  status: 'sending' | 'failed';
+  error?: string;
+}
+
+interface ConversationWindow {
+  lastInboundAt: string | null;
+  closesAt: string | null;
+  open: boolean;
+}
+
+interface MediaUsage {
+  files: number;
+  bytes: number;
+  byKind: { kind: string; files: number; bytes: number }[];
 }
 
 interface StatsToday {
@@ -213,6 +241,15 @@ const UrgencyBadge: React.FC<{ conv: Conversation; nowMs: number }> = ({ conv, n
   );
 };
 
+/** Mensagem de erro da API (o backend responde { message }) com texto amigável de reserva. */
+function apiErrorMessage(err: any, fallback: string): string {
+  const msg = err?.response?.data?.message;
+  if (typeof msg === 'string' && msg.trim()) return msg;
+  if (err?.code === 'ECONNABORTED') return 'O envio demorou demais. Verifique a conexão e tente de novo.';
+  if (err && !err.response) return 'Sem conexão com o servidor. Verifique a internet e tente de novo.';
+  return fallback;
+}
+
 // ─── Media URL helper ─────────────────────────────────────────────────────────
 
 function getMediaUrl(mediaId: string | null | undefined): string | null {
@@ -342,6 +379,15 @@ interface ChatPanelProps {
   setNewMessage: React.Dispatch<React.SetStateAction<string>>;
   handleSend: (e: React.FormEvent) => void;
   sendIsPending: boolean;
+  sendError: string | null;
+  windowOpen: boolean;
+  onSendImage: (blob: Blob, caption: string) => void;
+  onSendAudio: (blob: Blob, seconds: number) => void;
+  pendingMedia: PendingMedia[];
+  onRetryPending: (tempId: string) => void;
+  onDismissPending: (tempId: string) => void;
+  onResendFailed: (messageId: string) => void;
+  resendingId: string | null;
   displayName: (conv: Conversation) => string;
   activeTag: (conv: Conversation) => string | null;
   menuStages: StageDef[];
@@ -358,6 +404,8 @@ const ChatPanel: React.FC<ChatPanelProps> = React.memo(({
   handleTag, setShowDeleteConfirm, messages, chatEndRef, setLightboxSrc,
   newMessage, setNewMessage, handleSend, sendIsPending, displayName, activeTag,
   menuStages, onRegisterCustomer, onClose,
+  sendError, windowOpen, onSendImage, onSendAudio, pendingMedia, onRetryPending, onDismissPending,
+  onResendFailed, resendingId,
 }) => (
   <>
     {/* Chat header */}
@@ -461,33 +509,80 @@ const ChatPanel: React.FC<ChatPanelProps> = React.memo(({
             }`}>
               <span>{formatRelativeTime(msg.timestamp)}</span>
               {msg.direction === 'outbound' && (
-                msg.status === 'read' ? <FiCheckCircle size={12} /> : <FiCheck size={12} />
+                msg.status === 'failed' ? <FiAlertCircle size={12} title="Falhou" />
+                : msg.status === 'read' ? <FiCheckCircle size={12} title="Lida" />
+                : msg.status === 'delivered' ? <span className="flex -space-x-1.5" title="Entregue"><FiCheck size={12} /><FiCheck size={12} /></span>
+                : <FiCheck size={12} title="Enviada" />
               )}
             </div>
+            {msg.direction === 'outbound' && msg.status === 'failed' && (
+              <div className="mt-1.5 pt-1.5 border-t border-white/30 text-xs space-y-1">
+                <p className="font-medium">⚠ Não entregue{msg.errorMessage ? `: ${msg.errorMessage}` : ''}{msg.errorCode ? ` (código ${msg.errorCode})` : ''}</p>
+                {(msg.type === 'image' || msg.type === 'audio') && (
+                  <button type="button"
+                    onClick={() => onResendFailed(msg.id)}
+                    disabled={resendingId === msg.id}
+                    className="inline-flex items-center gap-1 underline font-semibold disabled:opacity-60">
+                    <FiRefreshCw size={11} className={resendingId === msg.id ? 'animate-spin' : ''} />
+                    {resendingId === msg.id ? 'Reenviando...' : 'Tentar de novo'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      ))}
+
+      {/* Mídias sendo enviadas (ou que a Meta recusou na hora) */}
+      {pendingMedia.map(p => (
+        <div key={p.tempId} className="flex justify-end">
+          <div className={`max-w-sm px-4 py-2 rounded-2xl rounded-br-sm text-white ${p.status === 'failed' ? 'bg-red-500' : 'bg-primary opacity-80'}`}>
+            {p.kind === 'image' ? (
+              <div className="space-y-1">
+                <img src={p.previewUrl} alt="Imagem" className="w-52 h-40 object-cover rounded-xl" />
+                {p.caption && <p className="text-sm">{p.caption}</p>}
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 min-w-[200px]">
+                <FiVolume2 size={18} className="flex-shrink-0 opacity-70" />
+                <audio controls src={p.previewUrl} className="h-8 flex-1" style={{ filter: 'invert(1) brightness(1.8)' }} />
+              </div>
+            )}
+            {p.status === 'sending' ? (
+              <p className="flex items-center justify-end gap-1 mt-1 text-xs opacity-80">
+                <FiClock size={12} /> Enviando…
+              </p>
+            ) : (
+              <div className="mt-1.5 pt-1.5 border-t border-white/30 text-xs space-y-1.5">
+                <p className="font-medium">⚠ {p.error ?? 'Falha no envio'}</p>
+                <div className="flex gap-3">
+                  <button type="button" onClick={() => onRetryPending(p.tempId)} className="inline-flex items-center gap-1 underline font-semibold">
+                    <FiRefreshCw size={11} /> Tentar de novo
+                  </button>
+                  <button type="button" onClick={() => onDismissPending(p.tempId)} className="underline opacity-80">
+                    Descartar
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       ))}
       <div ref={chatEndRef} />
     </div>
 
-    {/* Input */}
-    <div className="flex-shrink-0 border-t border-gray-200 p-3">
-      <form onSubmit={handleSend} className="flex gap-2">
-        <input
-          type="text"
-          placeholder="Digite uma mensagem..."
-          value={newMessage}
-          onChange={e => setNewMessage(e.target.value)}
-          className="input-base flex-1 text-sm"
-        />
-        <Button variant="primary" type="submit"
-          loading={sendIsPending} disabled={!newMessage.trim()}
-          className="flex items-center gap-1.5"
-        >
-          <FiSend size={16} />
-        </Button>
-      </form>
-    </div>
+    {/* Input (texto, imagem, áudio) — key por telefone: rascunho/gravação nunca vaza para outra conversa */}
+    <ChatComposer
+      key={contactPhone ?? 'none'}
+      windowOpen={windowOpen}
+      newMessage={newMessage}
+      setNewMessage={setNewMessage}
+      handleSend={handleSend}
+      sendIsPending={sendIsPending}
+      sendError={sendError}
+      onSendImage={onSendImage}
+      onSendAudio={onSendAudio}
+    />
   </>
 ));
 
@@ -612,6 +707,26 @@ export const Messages: React.FC = () => {
       }),
   });
 
+  // Janela de 24h da Meta (mensagem livre só se o cliente escreveu nas últimas 24h)
+  const { data: chatWindow } = useQuery<ConversationWindow>({
+    queryKey: ['chat-window', contactPhone],
+    queryFn: async () => (await api.get(`/messages/window/${encodeURIComponent(contactPhone!)}`)).data,
+    enabled: !!contactPhone,
+    refetchInterval: 5 * 60_000,
+  });
+  // Enquanto carrega, não bloqueia (o backend confere de novo e devolve 422 se fechada)
+  const windowOpen = !chatWindow
+    ? true
+    : !!chatWindow.closesAt && new Date(chatWindow.closesAt).getTime() > nowMs;
+
+  // Espaço ocupado pelas mídias guardadas (só admin)
+  const { data: mediaUsage } = useQuery<MediaUsage>({
+    queryKey: ['messages-media-usage'],
+    queryFn: async () => (await api.get('/messages/media-usage')).data,
+    enabled: isAdmin,
+    refetchInterval: 10 * 60_000,
+  });
+
   const { data: customerResults } = useQuery({
     queryKey: ['customer-search', newConvSearch],
     queryFn: async () => {
@@ -626,11 +741,16 @@ export const Messages: React.FC = () => {
 
   const sendMutation = useMutation({
     mutationFn: (data: { to: string; content: string }) => api.post('/messages/send', data),
+    onMutate: () => setSendError(null),
     onSuccess: () => {
       setNewMessage('');
       queryClient.invalidateQueries({ queryKey: ['chat-history', contactPhone] });
       queryClient.invalidateQueries({ queryKey: ['conversations'] });
       queryClient.invalidateQueries({ queryKey: ['messages-stats-today'] });
+    },
+    onError: (err: any) => {
+      setSendError(apiErrorMessage(err, 'Falha ao enviar a mensagem. Tente de novo.'));
+      if (err?.response?.status === 422) queryClient.invalidateQueries({ queryKey: ['chat-window'] });
     },
   });
 
@@ -642,6 +762,82 @@ export const Messages: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['messages-stats-today'] });
     },
   });
+
+  // ── Envio de mídia (imagem / áudio gravado) ──────────────────────────────────
+
+  const [pendingMedia, setPendingMedia] = useState<PendingMedia[]>([]);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [resendingId, setResendingId] = useState<string | null>(null);
+
+  useEffect(() => { setSendError(null); }, [contactPhone]);
+
+  const uploadPending = async (item: PendingMedia) => {
+    setPendingMedia(list => list.map(p => p.tempId === item.tempId ? { ...p, status: 'sending', error: undefined } : p));
+    const fd = new FormData();
+    fd.append('to', item.phone);
+    fd.append('kind', item.kind);
+    if (item.kind === 'image' && item.caption) fd.append('caption', item.caption);
+    const ext = item.kind === 'image' ? 'jpg' : (item.blob.type.includes('mp4') ? 'm4a' : item.blob.type.includes('ogg') ? 'ogg' : 'webm');
+    fd.append('file', item.blob, `${item.kind}.${ext}`);
+    try {
+      await api.post('/messages/send-media', fd, { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120_000 });
+      setPendingMedia(list => list.filter(p => p.tempId !== item.tempId));
+      URL.revokeObjectURL(item.previewUrl);
+      queryClient.invalidateQueries({ queryKey: ['chat-history', item.phone] });
+      queryClient.invalidateQueries({ queryKey: ['conversations'] });
+      queryClient.invalidateQueries({ queryKey: ['messages-stats-today'] });
+      if (isAdmin) queryClient.invalidateQueries({ queryKey: ['messages-media-usage'] });
+    } catch (err: any) {
+      const msg = apiErrorMessage(err, 'Falha ao enviar. Verifique a conexão e tente de novo.');
+      setPendingMedia(list => list.map(p => p.tempId === item.tempId ? { ...p, status: 'failed', error: msg } : p));
+      if (err?.response?.status === 422) queryClient.invalidateQueries({ queryKey: ['chat-window'] });
+    }
+  };
+
+  const queueMedia = (kind: 'image' | 'audio', blob: Blob, caption: string) => {
+    if (!contactPhone) return;
+    const item: PendingMedia = {
+      tempId: `tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      phone: contactPhone,
+      kind,
+      blob,
+      previewUrl: URL.createObjectURL(blob),
+      caption,
+      status: 'sending',
+    };
+    setPendingMedia(list => [...list, item]);
+    void uploadPending(item);
+  };
+
+  const retryPending = (tempId: string) => {
+    const item = pendingMedia.find(p => p.tempId === tempId);
+    if (item) void uploadPending(item);
+  };
+
+  const dismissPending = (tempId: string) => {
+    setPendingMedia(list => {
+      const item = list.find(p => p.tempId === tempId);
+      if (item) URL.revokeObjectURL(item.previewUrl);
+      return list.filter(p => p.tempId !== tempId);
+    });
+  };
+
+  /** Reenvio de mídia que a Meta marcou como falha depois (webhook), a partir da cópia guardada. */
+  const resendFailed = async (messageId: string) => {
+    setResendingId(messageId);
+    setSendError(null);
+    try {
+      await api.post(`/messages/${messageId}/resend-media`);
+      queryClient.invalidateQueries({ queryKey: ['chat-history', contactPhone] });
+    } catch (err: any) {
+      setSendError(apiErrorMessage(err, 'Não foi possível reenviar. Tente de novo.'));
+      if (err?.response?.status === 422) queryClient.invalidateQueries({ queryKey: ['chat-window'] });
+    } finally {
+      setResendingId(null);
+    }
+  };
+
+  const pendingForChat = pendingMedia.filter(p => p.phone === contactPhone);
 
   const tagMutation = useMutation({
     mutationFn: ({ phone, tag, lostReason }: { phone: string; tag: string; lostReason?: string | null }) =>
@@ -686,6 +882,12 @@ export const Messages: React.FC = () => {
     });
     socket.on('conversation_updated', () => {
       queryClient.invalidateQueries({ queryKey: ['conversations'] });
+      // Mensagem nova do cliente reabre a janela de 24h
+      queryClient.invalidateQueries({ queryKey: ['chat-window'] });
+    });
+    // Status de envio (entregue / lida / falhou) vindo do webhook
+    socket.on('message_status', () => {
+      queryClient.invalidateQueries({ queryKey: ['chat-history'] });
     });
     return () => { socket.disconnect(); };
   }, [queryClient]);
@@ -700,6 +902,11 @@ export const Messages: React.FC = () => {
     if (messages && messages.length > 0)
       chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
+
+  // Rola até a mídia que acabou de entrar na fila de envio
+  useEffect(() => {
+    if (pendingForChat.length > 0) chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [pendingForChat.length]);
 
   // ── Handlers ─────────────────────────────────────────────────────────────────
 
@@ -811,6 +1018,15 @@ export const Messages: React.FC = () => {
     setNewMessage,
     handleSend,
     sendIsPending: sendMutation.isPending,
+    sendError,
+    windowOpen,
+    onSendImage: (blob: Blob, caption: string) => queueMedia('image', blob, caption),
+    onSendAudio: (blob: Blob) => queueMedia('audio', blob, ''),
+    pendingMedia: pendingForChat,
+    onRetryPending: retryPending,
+    onDismissPending: dismissPending,
+    onResendFailed: resendFailed,
+    resendingId,
     displayName,
     activeTag,
     menuStages,
@@ -848,6 +1064,19 @@ export const Messages: React.FC = () => {
                   {label}
                 </button>
               ))}
+            </div>
+          )}
+          {/* Espaço das mídias guardadas — só admin */}
+          {isAdmin && mediaUsage && (
+            <div
+              className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-sm"
+              title={mediaUsage.byKind.length
+                ? mediaUsage.byKind.map(k => `${k.kind}: ${formatBytes(k.bytes)} (${k.files})`).join('\n')
+                : 'Nenhuma mídia guardada ainda'}
+            >
+              <FiHardDrive size={14} className="text-gray-500" />
+              <span className="font-semibold text-gray-700">{formatBytes(mediaUsage.bytes)}</span>
+              <span className="text-gray-500">em mídias ({mediaUsage.files})</span>
             </div>
           )}
           {/* Stats today */}
@@ -1230,8 +1459,13 @@ export const Messages: React.FC = () => {
                 onChange={e => setNewConvMessage(e.target.value)}
                 rows={4} className="input-base w-full resize-none" />
             </div>
+            {newConvMutation.isError && (
+              <p className="text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {apiErrorMessage(newConvMutation.error, 'Falha ao enviar a mensagem.')}
+              </p>
+            )}
             <div className="flex gap-3 justify-end">
-              <Button variant="secondary" onClick={() => { setShowNewConvModal(false); setNewConvSearch(''); setNewConvSelected(null); setNewConvMessage(''); }}>
+              <Button variant="secondary" onClick={() => { setShowNewConvModal(false); setNewConvSearch(''); setNewConvSelected(null); setNewConvMessage(''); newConvMutation.reset(); }}>
                 Cancelar
               </Button>
               <Button variant="primary" loading={newConvMutation.isPending}

@@ -49,3 +49,8 @@ export function notifyNewMessage(phone: string, message: any) {
     io.emit('conversation_updated', message); // Atualiza a lista de conversas globalmente
   }
 }
+
+/** Avisa as telas abertas que o status de uma mensagem enviada mudou (entregue, lida, falhou). */
+export function notifyMessageStatus(payload: { metaMessageId: string; status: string }) {
+  if (io) io.emit('message_status', payload);
+}
