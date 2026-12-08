@@ -279,6 +279,101 @@ const EMPTY_FORM: FormData = {
   city: '', deliveryDate: '', deliveryTime: '',
 };
 
+// ─── Rascunho local (localStorage) ───────────────────────────────────────────
+// Privacidade: o rascunho fica só neste aparelho, expira em 24h e é apagado
+// assim que o pedido é enviado. A chave usa um hash do código do vendedor —
+// o código em si nunca é gravado junto com os dados.
+
+const DRAFT_PREFIX = 'orderform-draft:';
+const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+const PRODUCTS_MIN_INTERVAL_MS = 30 * 1000;
+
+interface DraftPayload { v: 1; savedAt: number; form: FormData; cart: CartItem[] }
+
+/** FNV-1a 32 bits — só para não expor o código na chave (não é criptografia). */
+function hashCode(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
+const draftKey = (sellerCode: string) => DRAFT_PREFIX + hashCode(sellerCode.toUpperCase());
+
+function isFormEmpty(f: FormData, cart: CartItem[]): boolean {
+  return cart.length === 0 && (Object.keys(EMPTY_FORM) as (keyof FormData)[]).every(k => !String(f[k] ?? '').trim());
+}
+
+function draftRemove(sellerCode: string) {
+  try { localStorage.removeItem(draftKey(sellerCode)); } catch { /* storage indisponível */ }
+}
+
+function draftSave(sellerCode: string, form: FormData, cart: CartItem[]): number | null {
+  try {
+    const savedAt = Date.now();
+    const payload: DraftPayload = { v: 1, savedAt, form, cart };
+    localStorage.setItem(draftKey(sellerCode), JSON.stringify(payload));
+    return savedAt;
+  } catch {
+    return null; // modo anônimo / cota cheia / bloqueado — segue sem rascunho
+  }
+}
+
+/** Lê e valida o rascunho; descarta (e apaga) se vencido ou corrompido. */
+function draftLoad(sellerCode: string): DraftPayload | null {
+  try {
+    const raw = localStorage.getItem(draftKey(sellerCode));
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (!p || p.v !== 1 || typeof p.savedAt !== 'number' || Date.now() - p.savedAt > DRAFT_TTL_MS) {
+      localStorage.removeItem(draftKey(sellerCode));
+      return null;
+    }
+    const form = { ...EMPTY_FORM };
+    for (const k of Object.keys(EMPTY_FORM) as (keyof FormData)[]) {
+      if (typeof p.form?.[k] === 'string') (form as any)[k] = p.form[k];
+    }
+    if (!['avista', 'cartao', 'crediario', ''].includes(form.paymentType)) form.paymentType = '';
+    const cart: CartItem[] = Array.isArray(p.cart)
+      ? p.cart
+          .filter((i: any) => i && i.product && typeof i.product.name === 'string' && typeof i.product.price === 'number' && Number.isInteger(i.qty) && i.qty > 0)
+          .map((i: any) => ({
+            product: { name: i.product.name, price: i.product.price, description: typeof i.product.description === 'string' ? i.product.description : null },
+            qty: i.qty,
+          }))
+      : [];
+    if (isFormEmpty(form, cart)) { localStorage.removeItem(draftKey(sellerCode)); return null; }
+    return { v: 1, savedAt: p.savedAt, form, cart };
+  } catch {
+    return null;
+  }
+}
+
+/** Remove rascunhos vencidos de qualquer vendedor (privacidade em aparelho compartilhado). */
+function draftSweepExpired() {
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(DRAFT_PREFIX)) keys.push(k);
+    }
+    for (const k of keys) {
+      try {
+        const p = JSON.parse(localStorage.getItem(k) || 'null');
+        if (!p || typeof p.savedAt !== 'number' || Date.now() - p.savedAt > DRAFT_TTL_MS) localStorage.removeItem(k);
+      } catch { try { localStorage.removeItem(k); } catch { /* ignore */ } }
+    }
+  } catch { /* storage indisponível */ }
+}
+
+/** HH:MM no fuso de São Paulo (UTC−3), sem toLocaleString. */
+function fmtTimeSP(ms: number): string {
+  const sp = new Date(ms - 3 * 60 * 60 * 1000);
+  return `${String(sp.getUTCHours()).padStart(2, '0')}:${String(sp.getUTCMinutes()).padStart(2, '0')}`;
+}
+
 export const OrderForm: React.FC = () => {
   const [code, setCode]               = useState('');
   const [seller, setSeller]           = useState<Seller | null>(null);
@@ -312,6 +407,21 @@ export const OrderForm: React.FC = () => {
   const [waUrl, setWaUrl]                   = useState('');   // não-vazio = reserva ok
   const [waSent, setWaSent]                 = useState(false); // true = vendedor tocou em "Abrir WA"
 
+  // Lista de produtos sempre atual
+  const [productRefreshing, setProductRefreshing] = useState(false);
+  const [productNotice, setProductNotice] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+  const lastProductsFetchRef = useRef(0);
+  const sellerCodeRef = useRef<string | null>(null);
+  const productNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Rascunho
+  const [draftRestored, setDraftRestored] = useState(false);
+  const [draftSavedAt, setDraftSavedAt]   = useState<number | null>(null);
+  const [slotNotice, setSlotNotice]       = useState('');
+  const lastDraftJsonRef = useRef(''); // conteúdo do último rascunho gravado ('' = nenhum)
+
+  useEffect(() => { draftSweepExpired(); }, []);
+
   // Load holidays when seller confirmed
   useEffect(() => {
     if (!seller) return;
@@ -324,15 +434,123 @@ export const OrderForm: React.FC = () => {
     }).catch(() => {});
   }, [seller]);
 
+  /**
+   * Busca a lista de produtos. Nunca mexe no carrinho.
+   * - initial: primeira carga (mostra o "Carregando produtos...")
+   * - focus:   ao focar a busca — no máximo 1x a cada 30s, silenciosa
+   * - manual:  botão "Atualizar lista" — força, com aviso de sucesso/erro
+   */
+  const loadProducts = useCallback(async (mode: 'initial' | 'focus' | 'manual') => {
+    const sellerCode = sellerCodeRef.current;
+    if (!sellerCode) return;
+    if (mode === 'focus' && Date.now() - lastProductsFetchRef.current < PRODUCTS_MIN_INTERVAL_MS) return;
+    lastProductsFetchRef.current = Date.now();
+
+    if (mode === 'initial') setProductLoading(true);
+    else setProductRefreshing(true);
+    try {
+      const r = await API.get<ProductEntry[]>(`/order-form/products?code=${encodeURIComponent(sellerCode)}`);
+      if (sellerCodeRef.current !== sellerCode) return; // vendedor trocou no meio
+      setAllProducts(r.data);
+      if (mode === 'manual') showProductNotice('ok', 'Lista atualizada');
+    } catch {
+      if (sellerCodeRef.current !== sellerCode) return;
+      if (mode === 'initial') setAllProducts([]);
+      // em 'focus' mantém a lista atual sem alarde; no 'manual' avisa
+      if (mode === 'manual') showProductNotice('error', 'Não foi possível atualizar agora. Verifique a internet e tente de novo.');
+      lastProductsFetchRef.current = 0; // permite nova tentativa no próximo foco
+    } finally {
+      if (sellerCodeRef.current === sellerCode) {
+        if (mode === 'initial') setProductLoading(false);
+        else setProductRefreshing(false);
+      }
+    }
+  }, []);
+
+  const showProductNotice = (type: 'ok' | 'error', text: string) => {
+    if (productNoticeTimerRef.current) clearTimeout(productNoticeTimerRef.current);
+    setProductNotice({ type, text });
+    productNoticeTimerRef.current = setTimeout(() => setProductNotice(null), type === 'ok' ? 2500 : 5000);
+  };
+
   // Load products when seller confirmed
   useEffect(() => {
-    if (!seller) { setAllProducts([]); setCartItems([]); setCartError(''); setProductSearch(''); setDebouncedSearch(''); return; }
-    setProductLoading(true);
-    API.get<ProductEntry[]>(`/order-form/products?code=${encodeURIComponent(seller.code)}`)
-      .then(r => setAllProducts(r.data))
-      .catch(() => setAllProducts([]))
-      .finally(() => setProductLoading(false));
-  }, [seller]);
+    sellerCodeRef.current = seller?.code ?? null;
+    if (!seller) {
+      setAllProducts([]); setCartItems([]); setCartError(''); setProductSearch(''); setDebouncedSearch('');
+      setProductRefreshing(false); setProductNotice(null); lastProductsFetchRef.current = 0;
+      return;
+    }
+    loadProducts('initial');
+  }, [seller, loadProducts]);
+
+  // ── Rascunho: salva automaticamente (debounce 1s) ─────────────────────────
+  useEffect(() => {
+    if (!seller || waUrl) return; // após reservar o pedido não salva mais
+    const sellerCode = seller.code;
+    const t = setTimeout(() => {
+      if (isFormEmpty(form, cartItems)) {
+        if (lastDraftJsonRef.current !== '') { draftRemove(sellerCode); setDraftSavedAt(null); lastDraftJsonRef.current = ''; }
+        return;
+      }
+      // só grava se mudou algo (reabrir a página não renova o prazo de 24h)
+      const json = JSON.stringify({ form, cartItems });
+      if (json === lastDraftJsonRef.current) return;
+      const at = draftSave(sellerCode, form, cartItems);
+      if (at) { setDraftSavedAt(at); lastDraftJsonRef.current = json; }
+    }, 1000);
+    return () => clearTimeout(t);
+  }, [seller, form, cartItems, waUrl]);
+
+  /** Restaura o rascunho do vendedor (se houver). O horário NÃO é tido como reservado: revalida na agenda. */
+  const restoreDraft = (s: Seller) => {
+    const d = draftLoad(s.code);
+    if (!d) return;
+    const { deliveryTime: savedTime, ...rest } = d.form;
+    setForm({ ...rest, deliveryTime: '' });
+    setCartItems(d.cart);
+    lastDraftJsonRef.current = JSON.stringify({ form: d.form, cartItems: d.cart });
+    setDraftRestored(true);
+    setDraftSavedAt(d.savedAt);
+
+    if (!savedTime || !d.form.deliveryDate || !d.form.city) return;
+    const { deliveryDate, city } = d.form;
+    const dateStr = deliveryDate.split('-').reverse().join('/');
+    const minOk = s.canScheduleSameDay ? deliveryDate >= todaySPStr() : deliveryDate > todaySPStr();
+    if (!minOk || !getTimeSlots(deliveryDate, city).includes(savedTime)) {
+      setSlotNotice(`O horário ${savedTime} de ${dateStr} não está mais disponível para agendamento. Escolha outra data/horário.`);
+      return;
+    }
+    API.get<string[]>(`/order-form/booked-slots?date=${deliveryDate}&code=${encodeURIComponent(s.code)}`)
+      .then(r => {
+        if (sellerCodeRef.current !== s.code) return;
+        if (r.data.includes(savedTime)) {
+          setSlotNotice(`O horário ${savedTime} de ${dateStr} foi reservado por outro vendedor. Escolha outro horário.`);
+          return;
+        }
+        // só devolve o horário se o vendedor ainda não mexeu em data/cidade/horário
+        setForm(f => (f.deliveryDate === deliveryDate && f.city === city && !f.deliveryTime) ? { ...f, deliveryTime: savedTime } : f);
+      })
+      .catch(() => {
+        if (sellerCodeRef.current !== s.code) return;
+        setSlotNotice(`Não foi possível confirmar o horário ${savedTime} de ${dateStr}. Selecione o horário novamente.`);
+      });
+  };
+
+  const resetOrderState = () => {
+    setForm(EMPTY_FORM); setErrors({}); setWaUrl(''); setWaSent(false); setCepError('');
+    setCartItems([]); setCartError(''); setProductSearch(''); setDebouncedSearch(''); setShowProductList(false);
+    setBookedSlots(new Set()); setReserveError('');
+    setDraftRestored(false); setDraftSavedAt(null); setSlotNotice('');
+    lastDraftJsonRef.current = '';
+  };
+
+  /** "Começar do zero" / "Limpar": apaga o rascunho e esvazia o formulário. */
+  const discardDraft = () => {
+    if (!window.confirm('Apagar todos os dados preenchidos neste pedido?')) return;
+    if (seller) draftRemove(seller.code);
+    resetOrderState();
+  };
 
   const filteredProducts = useMemo(() => {
     if (!debouncedSearch.trim()) return allProducts;
@@ -399,13 +617,18 @@ export const OrderForm: React.FC = () => {
     setForm(f => ({ ...f, deliveryTime: '' }));
   }, [form.deliveryDate, form.city]);
 
+  // Aviso de horário do rascunho some quando o vendedor escolhe um horário
+  useEffect(() => { if (form.deliveryTime) setSlotNotice(''); }, [form.deliveryTime]);
+
   const validateCode = async () => {
     if (!code.trim()) { setCodeError('Informe o código'); return; }
     setCodeLoading(true);
     setCodeError('');
     try {
       const res = await API.get<Omit<Seller, 'code'>>(`/order-form/seller?code=${encodeURIComponent(code.toUpperCase())}`);
-      setSeller({ ...res.data, code: code.toUpperCase(), canScheduleSameDay: Boolean(res.data.canScheduleSameDay) });
+      const s: Seller = { ...res.data, code: code.toUpperCase(), canScheduleSameDay: Boolean(res.data.canScheduleSameDay) };
+      setSeller(s);
+      restoreDraft(s);
     } catch (e: any) {
       setCodeError(e.response?.data?.error ?? 'Código inválido');
     } finally {
@@ -566,6 +789,10 @@ export const OrderForm: React.FC = () => {
         city:         form.city,
       });
       const msg = buildMessage();
+      // Pedido enviado: apaga o rascunho imediatamente (dados pessoais do cliente)
+      draftRemove(seller!.code);
+      lastDraftJsonRef.current = '';
+      setDraftRestored(false); setDraftSavedAt(null); setSlotNotice('');
       setWaUrl(`https://wa.me/?text=${encodeURIComponent(msg)}`);
     } catch (e: any) {
       const status = e.response?.status;
@@ -605,7 +832,7 @@ export const OrderForm: React.FC = () => {
                 <p className="text-xs text-green-600">Código validado</p>
               </div>
               <button
-                onClick={() => { setSeller(null); setCode(''); setForm(EMPTY_FORM); setWaUrl(''); setWaSent(false); setCartItems([]); setCartError(''); setProductSearch(''); setDebouncedSearch(''); setAllProducts([]); setShowProductList(false); setBookedSlots(new Set()); setReserveError(''); }}
+                onClick={() => { setSeller(null); setCode(''); resetOrderState(); setAllProducts([]); }}
                 className="ml-auto text-xs text-gray-400 hover:text-gray-600 underline"
               >
                 Trocar
@@ -637,6 +864,35 @@ export const OrderForm: React.FC = () => {
         {/* ── Form (só aparece após código válido) ─────────── */}
         {seller && (
           <>
+            {/* Rascunho recuperado / salvo neste aparelho */}
+            {waUrl === '' && draftRestored && (
+              <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 space-y-3">
+                <p className="text-sm text-blue-900">
+                  <span className="mr-1">📝</span>
+                  <strong>Recuperamos o pedido que você estava preenchendo.</strong>
+                </p>
+                <div className="flex gap-2">
+                  <button type="button" onClick={() => setDraftRestored(false)}
+                    className="flex-1 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold">
+                    Continuar
+                  </button>
+                  <button type="button" onClick={discardDraft}
+                    className="flex-1 py-2.5 rounded-xl border-2 border-blue-200 text-blue-700 text-sm font-semibold bg-white">
+                    Começar do zero
+                  </button>
+                </div>
+              </div>
+            )}
+            {waUrl === '' && !draftRestored && draftSavedAt && (
+              <div className="flex items-center justify-between gap-2 px-1 text-xs text-gray-500">
+                <span>💾 Rascunho salvo neste aparelho às {fmtTimeSP(draftSavedAt)} (apaga em 24h)</span>
+                <button type="button" onClick={discardDraft}
+                  className="flex-shrink-0 px-3 py-1.5 rounded-lg border border-gray-200 text-gray-600 font-medium bg-white">
+                  Limpar
+                </button>
+              </div>
+            )}
+
             {/* Dados do cliente */}
             <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5 space-y-4">
               <h2 className="font-semibold text-gray-900">👤 Dados do Cliente</h2>
@@ -760,7 +1016,27 @@ export const OrderForm: React.FC = () => {
 
             {/* Produtos */}
             <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5 space-y-3">
-              <h2 className="font-semibold text-gray-900">🛍️ Produtos</h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-semibold text-gray-900">🛍️ Produtos</h2>
+                {!productLoading && (
+                  <button
+                    type="button"
+                    onClick={() => loadProducts('manual')}
+                    disabled={productRefreshing}
+                    className="flex items-center gap-1.5 text-xs text-gray-500 hover:text-primary py-1.5 px-2 -mr-2 rounded-lg disabled:opacity-60"
+                  >
+                    {productRefreshing
+                      ? <div className="w-3 h-3 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+                      : <span aria-hidden>🔄</span>}
+                    {productRefreshing ? 'Atualizando...' : 'Atualizar lista de produtos'}
+                  </button>
+                )}
+              </div>
+              {productNotice && (
+                <p className={`text-xs ${productNotice.type === 'ok' ? 'text-green-600' : 'text-amber-600'}`}>
+                  {productNotice.type === 'ok' ? '✓ ' : '⚠️ '}{productNotice.text}
+                </p>
+              )}
 
               {/* Search / add */}
               {productLoading ? (
@@ -774,7 +1050,7 @@ export const OrderForm: React.FC = () => {
                     className="input-base w-full"
                     value={productSearch}
                     onChange={e => handleProductSearch(e.target.value)}
-                    onFocus={() => setShowProductList(true)}
+                    onFocus={() => { setShowProductList(true); loadProducts('focus'); }}
                     onBlur={() => setTimeout(() => setShowProductList(false), 150)}
                     placeholder="Buscar e adicionar produto..."
                     autoComplete="off"
@@ -912,6 +1188,13 @@ export const OrderForm: React.FC = () => {
             <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5 space-y-4">
               <h2 className="font-semibold text-gray-900">🚚 Entrega</h2>
 
+              {slotNotice && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-sm text-amber-800 flex gap-2">
+                  <span className="flex-shrink-0">⚠️</span>
+                  <span>{slotNotice}</span>
+                </div>
+              )}
+
               <Field label="Cidade de entrega" error={errors.city}>
                 <select className="input-base w-full" value={form.city} onChange={e => set('city', e.target.value)}>
                   <option value="">Selecione a cidade</option>
@@ -1047,7 +1330,7 @@ export const OrderForm: React.FC = () => {
                 </div>
 
                 <button
-                  onClick={() => { setForm(EMPTY_FORM); setWaUrl(''); setWaSent(false); setCepError(''); setCartItems([]); setCartError(''); setProductSearch(''); setDebouncedSearch(''); setShowProductList(false); setBookedSlots(new Set()); setReserveError(''); }}
+                  onClick={resetOrderState}
                   className="w-full py-3 rounded-xl border-2 border-gray-200 text-gray-600 font-semibold text-sm hover:border-gray-300 transition-colors"
                 >
                   Novo pedido
