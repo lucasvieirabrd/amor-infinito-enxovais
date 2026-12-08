@@ -170,6 +170,7 @@ export class WhatsAppService {
 
   /** Upload para /media com erro estruturado. Retorna o media_id. */
   async uploadMediaOrThrow(buffer: Buffer, mimeType: string, filename: string): Promise<string> {
+    console.log(`[WhatsApp] uploadMediaOrThrow → type=${mimeType} filename=${filename} bytes=${buffer.length} head=${buffer.subarray(0, 4).toString('hex').toUpperCase()}`);
     const form = new FormData();
     form.append('messaging_product', 'whatsapp');
     form.append('type', mimeType);

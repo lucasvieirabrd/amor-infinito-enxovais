@@ -10,6 +10,7 @@ import { rateLimit } from 'express-rate-limit';
 import { routes } from './routes';
 import { AppError } from './utils/AppError';
 import { ZodError } from 'zod';
+import { logFfmpegAvailability } from './utils/mediaProcessing';
 import { setupCronJobs } from './cron';
 import { setupWebSocket } from './websocket';
 import { fixOrphanInstallmentsOnStartup } from './startup-fixes';
@@ -118,6 +119,8 @@ fixOrphanInstallmentsOnStartup();
 if (process.env.NODE_ENV !== 'test') {
   httpServer.listen(port, () => {
     console.log(`[${process.env.TZ}] Servidor HTTP e WebSocket rodando na porta ${port}`);
+    // Diagnóstico: ffmpeg/ffprobe são necessários para enviar áudio de voz
+    void logFfmpegAvailability();
   });
 }
 

@@ -151,6 +151,27 @@ export class MessageController {
       console.log(`[proxyMedia] ✓ mediaId=${mediaId} source=${source} mimeType=${mimeType} bytes=${buffer.length}`);
       res.set('Content-Type', mimeType);
       res.set('Cache-Control', source === 'storage' ? 'private, max-age=86400' : 'private, max-age=3600');
+      res.set('Accept-Ranges', 'bytes');
+
+      // Range (206): o player de áudio precisa pular para o fim do OGG para saber a duração,
+      // e o Safari só toca áudio/vídeo se o servidor aceitar Range.
+      const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      if (range && (range[1] || range[2])) {
+        const size = buffer.length;
+        let start = range[1] ? parseInt(range[1], 10) : size - parseInt(range[2], 10);
+        let end = range[1] && range[2] ? parseInt(range[2], 10) : size - 1;
+        start = Math.max(0, start);
+        end = Math.min(end, size - 1);
+        if (start > end || start >= size) {
+          res.set('Content-Range', `bytes */${size}`);
+          return res.status(416).end();
+        }
+        res.status(206);
+        res.set('Content-Range', `bytes ${start}-${end}/${size}`);
+        res.set('Content-Length', String(end - start + 1));
+        return res.end(buffer.subarray(start, end + 1));
+      }
+
       res.set('Content-Length', String(buffer.length));
       return res.send(buffer);
     } catch (err: any) {

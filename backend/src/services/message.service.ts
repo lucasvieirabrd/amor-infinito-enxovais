@@ -218,7 +218,8 @@ export class MessageService {
     if (!/^(audio|video)\//.test(mimeType)) {
       throw new AppError('Arquivo de áudio inválido.', 422);
     }
-    const ogg = await convertToVoiceOgg(buffer);
+    // Sempre o CONVERTIDO: se a conversão falhar, lança — o original nunca segue para a Meta
+    const { buffer: ogg } = await convertToVoiceOgg(buffer, mimeType);
     if (ogg.length > META_AUDIO_MAX_BYTES) {
       throw new AppError('Áudio muito grande (máx. 16 MB).', 422);
     }
