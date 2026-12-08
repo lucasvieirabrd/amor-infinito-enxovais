@@ -19,6 +19,9 @@ messageRouter.get('/conversations', messageController.listConversations);
 // Estatísticas do dia
 messageRouter.get('/stats/today', messageController.getStatsToday);
 
+// Resumo do Funil de Vendas (leads de anúncio na semana e quantos fecharam)
+messageRouter.get('/funnel/summary', messageController.getFunnelSummary);
+
 // Histórico de chat por telefone
 messageRouter.get('/history/:phone', messageController.getChatHistory);
 

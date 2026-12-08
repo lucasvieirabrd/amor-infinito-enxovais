@@ -5,10 +5,12 @@ import socket from '../../services/socket';
 import {
   FiSearch, FiSend, FiCheck, FiCheckCircle, FiTag, FiX, FiPlus, FiTrash2,
   FiMessageSquare, FiArrowUp, FiArrowDown, FiList, FiGrid,
-  FiFile, FiDownload, FiVolume2, FiVideo, FiImage,
+  FiFile, FiDownload, FiVolume2, FiVideo, FiImage, FiZap, FiClock, FiUserPlus,
 } from 'react-icons/fi';
-import { Button, Badge } from '../../components/ui';
+import { useNavigate } from 'react-router-dom';
+import { Button } from '../../components/ui';
 import { formatInTimeZone } from 'date-fns-tz';
+import { useAuth } from '../../hooks/useAuth';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -21,10 +23,29 @@ interface Conversation {
   contactPhone?: string;
   lastMessage: string;
   lastMessageAt: string;
+  customerId?: string | null;
   customerName?: string;
+  profileName?: string | null;
   tag: string;
   conversationTag: string;
   notes?: string;
+  tagChangedAt?: string | null;
+  tagChangedRecently?: boolean;
+  lostReason?: string | null;
+  closedSaleId?: string | null;
+  closedSaleNumber?: string | null;
+  closedSaleTotal?: number | null;
+  adSourceId?: string | null;
+  adHeadline?: string | null;
+  adArrivedAt?: string | null;
+  waitingSince?: string | null;
+}
+
+interface FunnelSummary {
+  weekStart: string;
+  weekEnd: string;
+  leads: number;
+  closed: number;
 }
 
 interface Message {
@@ -47,37 +68,69 @@ interface StatsToday {
 }
 
 type ViewMode = 'list' | 'kanban';
+type Board = 'funil' | 'cobranca';
 
-// ─── Tag definitions ─────────────────────────────────────────────────────────
+// ─── Etapas (conversations.tag) ──────────────────────────────────────────────
+// O quadro é derivado da etapa: Funil de vendas × Cobrança.
 
-const TAGS = [
-  { value: 'Cobrança',  label: 'Cobrança',  badge: 'error'   as const, color: 'bg-red-100 text-red-800'          },
-  { value: 'Venda',     label: 'Venda',     badge: 'success' as const, color: 'bg-green-100 text-green-800'      },
-  { value: 'Follow',    label: 'Follow',    badge: 'info'    as const, color: 'bg-blue-100 text-blue-800'        },
-  { value: 'Anúncios',  label: 'Anúncios',  badge: 'info'    as const, color: 'bg-purple-100 text-purple-800'    },
-  { value: 'Pago',      label: 'Pago',      badge: 'success' as const, color: 'bg-emerald-100 text-emerald-800'  },
-  { value: 'none',      label: 'Sem Tag',   badge: 'default' as const, color: 'bg-gray-100 text-gray-500'        },
+interface StageDef {
+  value: string;
+  label: string;
+  board: Board;
+  color: string;   // badge
+  header: string;  // cabeçalho da coluna
+}
+
+const STAGES: StageDef[] = [
+  { value: 'Anúncios',       label: 'Anúncios',       board: 'funil',    color: 'bg-purple-100 text-purple-800',   header: 'bg-purple-50 border-purple-200'   },
+  { value: 'Em atendimento', label: 'Em atendimento', board: 'funil',    color: 'bg-green-100 text-green-800',     header: 'bg-green-50 border-green-200'     },
+  { value: 'Follow-up',      label: 'Follow-up',      board: 'funil',    color: 'bg-blue-100 text-blue-800',       header: 'bg-blue-50 border-blue-200'       },
+  { value: 'Fechou',         label: 'Fechou',         board: 'funil',    color: 'bg-teal-100 text-teal-800',       header: 'bg-teal-50 border-teal-200'       },
+  { value: 'Perdido',        label: 'Perdido',        board: 'funil',    color: 'bg-slate-200 text-slate-700',     header: 'bg-slate-50 border-slate-200'     },
+  { value: 'Cobrança',       label: 'Cobrança',       board: 'cobranca', color: 'bg-red-100 text-red-800',         header: 'bg-red-50 border-red-200'         },
+  { value: 'Pago',           label: 'Pago',           board: 'cobranca', color: 'bg-emerald-100 text-emerald-800', header: 'bg-emerald-50 border-emerald-200' },
+  { value: 'none',           label: 'Sem tag',        board: 'cobranca', color: 'bg-gray-100 text-gray-500',       header: 'bg-gray-50 border-gray-200'       },
 ];
 
-// ─── Kanban column definitions ────────────────────────────────────────────────
+const KNOWN_STAGE_VALUES = new Set(STAGES.map(s => s.value));
+const boardStages = (board: Board) => STAGES.filter(s => s.board === board);
 
-const KANBAN_COLUMNS = [
-  { value: 'Cobrança', label: 'COBRANÇA', color: 'bg-red-100 text-red-700',         header: 'bg-red-50 border-red-200'         },
-  { value: 'Venda',    label: 'VENDA',    color: 'bg-green-100 text-green-700',      header: 'bg-green-50 border-green-200'      },
-  { value: 'Follow',   label: 'FOLLOW',   color: 'bg-blue-100 text-blue-700',        header: 'bg-blue-50 border-blue-200'        },
-  { value: 'Anúncios', label: 'ANÚNCIOS', color: 'bg-purple-100 text-purple-700',    header: 'bg-purple-50 border-purple-200'    },
-  { value: 'Pago',     label: 'PAGO',     color: 'bg-emerald-100 text-emerald-700',  header: 'bg-emerald-50 border-emerald-200'  },
-  { value: 'none',     label: 'SEM TAG',  color: 'bg-gray-100 text-gray-500',        header: 'bg-gray-50 border-gray-200'        },
-];
+/** Etapa efetiva: valores desconhecidos/legados caem em "Sem tag" (nenhuma conversa some). */
+const stageOf = (conv: Conversation) => {
+  const tag = conv.conversationTag || 'none';
+  return KNOWN_STAGE_VALUES.has(tag) ? tag : 'none';
+};
 
 const TAB_ALL = 'Todas';
-const TABS = [TAB_ALL, ...TAGS.map(t => t.label)];
+const TABS = [{ value: TAB_ALL, label: TAB_ALL }, ...STAGES.map(s => ({ value: s.value, label: s.label }))];
 
-const tagBadge  = (tag: string) => TAGS.find(t => t.value === tag || t.label === tag)?.badge ?? 'info';
-const tagColor  = (tag: string) => TAGS.find(t => t.value === tag || t.label === tag)?.color ?? 'bg-gray-100 text-gray-500';
+const tagColor = (tag: string) => STAGES.find(s => s.value === tag)?.color ?? 'bg-gray-100 text-gray-500';
+const tagLabel = (tag: string) => STAGES.find(s => s.value === tag)?.label ?? tag;
 
-const kanbanColor = (tag: string) =>
-  KANBAN_COLUMNS.find(c => c.value === tag)?.color ?? tagColor(tag);
+const LOST_REASONS = ['Preço', 'Sumiu', 'Comprou em outro lugar', 'Sem interesse'];
+
+const BRL = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
+
+// ─── Preferência de quadro (por usuário) ─────────────────────────────────────
+
+const boardStorageKey = (userId?: string) => `messages-kanban-board:${userId ?? 'anon'}`;
+
+const readBoardPref = (userId?: string): Board | null => {
+  try {
+    const v = localStorage.getItem(boardStorageKey(userId));
+    return v === 'funil' || v === 'cobranca' ? v : null;
+  } catch {
+    return null;
+  }
+};
+
+const saveBoardPref = (userId: string | undefined, board: Board) => {
+  try {
+    localStorage.setItem(boardStorageKey(userId), board);
+  } catch {
+    // storage indisponível (modo privado etc.) — só não lembra a escolha
+  }
+};
 
 // ─── Date helpers ─────────────────────────────────────────────────────────────
 
@@ -103,6 +156,61 @@ const formatRelativeTime = (val: any): string => {
   if (msgDay === today) return timeStr;
   if (msgDay === yesterday) return `Ontem ${timeStr}`;
   return `${formatInTimeZone(d, TZ, 'dd/MM')} ${timeStr}`;
+};
+
+const formatDateTimeSP = (val: any): string => {
+  const d = parseDate(val);
+  return d ? formatInTimeZone(d, TZ, 'dd/MM/yyyy HH:mm') : '';
+};
+
+/** Minutos desde a 1ª mensagem do cliente ainda sem resposta manual da loja. */
+const waitingMinutes = (conv: Conversation, nowMs: number): number | null => {
+  const d = parseDate(conv.waitingSince);
+  if (!d) return null;
+  return Math.max(0, Math.floor((nowMs - d.getTime()) / 60_000));
+};
+
+const formatWaiting = (min: number): string => {
+  if (min < 60) return `${min}min`;
+  const h = Math.floor(min / 60);
+  if (h < 48) return `${h}h`;
+  return `${Math.floor(h / 24)}d`;
+};
+
+// ─── Selos e indicadores ─────────────────────────────────────────────────────
+
+const AdBadge: React.FC<{ conv: Conversation; compact?: boolean }> = ({ conv, compact }) => {
+  if (!conv.adArrivedAt) return null;
+  const tooltip = [
+    `Veio de anúncio${conv.adHeadline ? `: ${conv.adHeadline}` : ''}`,
+    `ID do anúncio: ${conv.adSourceId || '—'}`,
+    `Chegada: ${formatDateTimeSP(conv.adArrivedAt)}`,
+  ].join('\n');
+  return (
+    <span
+      title={tooltip}
+      className={`inline-flex items-center gap-1 max-w-full rounded-full bg-fuchsia-100 text-fuchsia-800 font-medium ${compact ? 'text-[11px] px-1.5 py-0.5' : 'text-xs px-2 py-0.5'}`}
+    >
+      <FiZap size={compact ? 10 : 12} className="flex-shrink-0" />
+      <span className="truncate">Anúncio{conv.adHeadline ? ` · ${conv.adHeadline}` : ''}</span>
+    </span>
+  );
+};
+
+const UrgencyBadge: React.FC<{ conv: Conversation; nowMs: number }> = ({ conv, nowMs }) => {
+  const min = waitingMinutes(conv, nowMs);
+  if (min === null || min < 15) return null;
+  const red = min >= 60;
+  return (
+    <span
+      title={`Última mensagem do cliente sem resposta desde ${formatDateTimeSP(conv.waitingSince)}`}
+      className={`inline-flex items-center gap-1 text-[11px] font-semibold px-1.5 py-0.5 rounded-full ${
+        red ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-800'
+      }`}
+    >
+      <FiClock size={10} /> sem resposta há {formatWaiting(min)}
+    </span>
+  );
 };
 
 // ─── Media URL helper ─────────────────────────────────────────────────────────
@@ -236,6 +344,8 @@ interface ChatPanelProps {
   sendIsPending: boolean;
   displayName: (conv: Conversation) => string;
   activeTag: (conv: Conversation) => string | null;
+  menuStages: StageDef[];
+  onRegisterCustomer?: () => void;
   onClose?: () => void;
 }
 
@@ -246,16 +356,28 @@ interface ChatPanelProps {
 const ChatPanel: React.FC<ChatPanelProps> = React.memo(({
   selectedConversation, contactPhone, tagMenuRef, showTagMenu, setShowTagMenu,
   handleTag, setShowDeleteConfirm, messages, chatEndRef, setLightboxSrc,
-  newMessage, setNewMessage, handleSend, sendIsPending, displayName, activeTag, onClose,
+  newMessage, setNewMessage, handleSend, sendIsPending, displayName, activeTag,
+  menuStages, onRegisterCustomer, onClose,
 }) => (
   <>
     {/* Chat header */}
-    <div className="flex-shrink-0 flex items-center justify-between px-5 py-3 border-b border-gray-200">
-      <div>
-        <h2 className="text-base font-bold text-gray-900">{selectedConversation ? displayName(selectedConversation) : ''}</h2>
-        <p className="text-xs text-gray-500">{contactPhone}</p>
+    <div className="flex-shrink-0 flex items-center justify-between gap-3 px-5 py-3 border-b border-gray-200">
+      <div className="min-w-0">
+        <h2 className="text-base font-bold text-gray-900 truncate">{selectedConversation ? displayName(selectedConversation) : ''}</h2>
+        <div className="flex items-center gap-2 flex-wrap">
+          <p className="text-xs text-gray-500">{contactPhone}</p>
+          {selectedConversation && <AdBadge conv={selectedConversation} />}
+        </div>
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 flex-shrink-0">
+        {/* Cadastrar cliente (contato que ainda não é cliente) */}
+        {onRegisterCustomer && (
+          <Button variant="secondary" size="sm" onClick={onRegisterCustomer}
+            className="flex items-center gap-1.5 text-sm" title="Cadastrar este contato como cliente">
+            <FiUserPlus size={14} />
+            <span className="hidden sm:inline">Cadastrar cliente</span>
+          </Button>
+        )}
         {/* Tag button */}
         <div className="relative" ref={tagMenuRef}>
           <Button variant="secondary" size="sm"
@@ -264,21 +386,32 @@ const ChatPanel: React.FC<ChatPanelProps> = React.memo(({
           >
             <FiTag size={14} />
             {selectedConversation && activeTag(selectedConversation)
-              ? <span className={`text-xs px-1.5 py-0.5 rounded-full font-medium ${tagColor(selectedConversation.conversationTag)}`}>{selectedConversation.conversationTag}</span>
+              ? <span className={`text-xs px-1.5 py-0.5 rounded-full font-medium ${tagColor(selectedConversation.conversationTag)}`}>{tagLabel(selectedConversation.conversationTag)}</span>
               : 'Tag'
             }
           </Button>
           {showTagMenu && (
-            <div className="absolute right-0 mt-1 w-44 bg-white rounded-lg shadow-xl border border-gray-200 z-20 py-1">
-              {TAGS.map(t => (
-                <button key={t.value}
-                  onClick={() => handleTag(t.value)}
-                  className="w-full text-left px-3 py-2 text-sm hover:bg-gray-50 flex items-center justify-between transition-colors"
-                >
-                  <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${t.color}`}>{t.label}</span>
-                  {selectedConversation?.conversationTag === t.value && <span className="text-primary text-xs">✓</span>}
-                </button>
-              ))}
+            <div className="absolute right-0 mt-1 w-52 bg-white rounded-lg shadow-xl border border-gray-200 z-20 py-1">
+              {(['funil', 'cobranca'] as Board[]).map(board => {
+                const items = menuStages.filter(s => s.board === board);
+                if (items.length === 0) return null;
+                return (
+                  <div key={board}>
+                    <p className="px-3 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                      {board === 'funil' ? 'Funil de vendas' : 'Cobrança'}
+                    </p>
+                    {items.map(t => (
+                      <button key={t.value}
+                        onClick={() => handleTag(t.value)}
+                        className="w-full text-left px-3 py-2 text-sm hover:bg-gray-50 flex items-center justify-between transition-colors"
+                      >
+                        <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${t.color}`}>{t.label}</span>
+                        {selectedConversation?.conversationTag === t.value && <span className="text-primary text-xs">✓</span>}
+                      </button>
+                    ))}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -362,6 +495,33 @@ const ChatPanel: React.FC<ChatPanelProps> = React.memo(({
 
 export const Messages: React.FC = () => {
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
+  const userTabs = user?.allowedTabs ?? [];
+  // Só cobrança: não admin, tem "cobranca" e não tem "vendas" → vê apenas o quadro Cobrança
+  const billingOnly = !isAdmin && userTabs.includes('cobranca') && !userTabs.includes('vendas');
+  const canRegisterCustomer = isAdmin || userTabs.includes('clientes');
+  const menuStages = billingOnly ? boardStages('cobranca') : STAGES;
+
+  const [boardPref, setBoardPref] = useState<Board | null>(() => readBoardPref(user?.id));
+  // useAuth pode carregar depois do primeiro render — relê a preferência do usuário certo
+  useEffect(() => { setBoardPref(readBoardPref(user?.id)); }, [user?.id]);
+  const board: Board = billingOnly ? 'cobranca' : (boardPref ?? 'funil');
+  const switchBoard = (b: Board) => {
+    setBoardPref(b);
+    saveBoardPref(user?.id, b);
+  };
+
+  const [adsOnly, setAdsOnly] = useState(false);
+  const [lostPrompt, setLostPrompt] = useState<{ phone: string; reason: string } | null>(null);
+
+  // Relógio para o indicador "sem resposta há X" (atualiza a cada minuto)
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(t);
+  }, []);
 
   const [viewMode, setViewMode] = useState<ViewMode>(() =>
     (localStorage.getItem('messages-view-mode') as ViewMode) ?? 'list'
@@ -428,6 +588,13 @@ export const Messages: React.FC = () => {
     refetchInterval: 60_000,
   });
 
+  const { data: funnelSummary } = useQuery<FunnelSummary>({
+    queryKey: ['messages-funnel-summary'],
+    queryFn: async () => (await api.get('/messages/funnel/summary')).data,
+    enabled: viewMode === 'kanban' && board === 'funil',
+    refetchInterval: 5 * 60_000,
+  });
+
   const { data: messages } = useQuery({
     queryKey: ['chat-history', contactPhone],
     queryFn: async () => {
@@ -477,14 +644,27 @@ export const Messages: React.FC = () => {
   });
 
   const tagMutation = useMutation({
-    mutationFn: ({ phone, tag }: { phone: string; tag: string }) =>
-      api.put(`/messages/conversations/${encodeURIComponent(phone)}/tag`, { tag }),
+    mutationFn: ({ phone, tag, lostReason }: { phone: string; tag: string; lostReason?: string | null }) =>
+      api.put(`/messages/conversations/${encodeURIComponent(phone)}/tag`, { tag, lostReason: lostReason ?? null }),
     onSuccess: (_, vars) => {
       setShowTagMenu(false);
-      setSelectedConversation(prev => prev ? { ...prev, conversationTag: vars.tag } : prev);
+      setLostPrompt(null);
+      setSelectedConversation(prev => prev ? { ...prev, conversationTag: vars.tag, lostReason: vars.lostReason ?? null } : prev);
       queryClient.invalidateQueries({ queryKey: ['conversations'] });
+      queryClient.invalidateQueries({ queryKey: ['messages-funnel-summary'] });
     },
   });
+
+  /** Mover para "Perdido" pede um motivo curto (opcional); demais etapas movem direto. */
+  const requestMove = (phone: string, tag: string) => {
+    if (!phone) return;
+    if (tag === 'Perdido') {
+      setShowTagMenu(false);
+      setLostPrompt({ phone, reason: '' });
+      return;
+    }
+    tagMutation.mutate({ phone, tag });
+  };
 
   const deleteMutation = useMutation({
     mutationFn: (phone: string) =>
@@ -531,7 +711,7 @@ export const Messages: React.FC = () => {
 
   const handleTag = (tag: string) => {
     if (!contactPhone) return;
-    tagMutation.mutate({ phone: contactPhone, tag });
+    requestMove(contactPhone, tag);
   };
 
   const handleDelete = () => {
@@ -549,9 +729,8 @@ export const Messages: React.FC = () => {
   };
 
   const handleDrop = (colValue: string) => {
-    if (dragConv && dragConv.conversationTag !== colValue) {
-      const phone = dragConv.contactPhone || dragConv.fromPhone;
-      tagMutation.mutate({ phone, tag: colValue });
+    if (dragConv && stageOf(dragConv) !== colValue) {
+      requestMove(convPhone(dragConv), colValue);
     }
     setDragConv(null);
     setDragOverCol(null);
@@ -565,20 +744,21 @@ export const Messages: React.FC = () => {
   // ── Filtered conversations (list mode) ──────────────────────────────
 
   const filtered = (conversations ?? []).filter(conv => {
-    const name  = (conv.customerName ?? '').toLowerCase();
+    const name  = (conv.customerName ?? conv.profileName ?? '').toLowerCase();
     const phone = (conv.contactPhone ?? conv.fromPhone ?? '').toLowerCase();
     const q     = chatSearch.toLowerCase();
     const matchSearch = name.includes(q) || phone.includes(q);
     if (!matchSearch) return false;
+    if (adsOnly && !conv.adArrivedAt) return false;
     if (activeTab === TAB_ALL) return true;
-    if (activeTab === 'Sem tag') return !conv.conversationTag || conv.conversationTag === 'none';
-    return conv.conversationTag === activeTab;
+    return stageOf(conv) === activeTab;
   });
 
   // ── Helpers ──────────────────────────────────────────────────────────────────
 
   const displayName = (conv: Conversation) =>
     conv.customerName ||
+    conv.profileName ||
     conv.contactPhone ||
     (conv.fromPhone !== 'SISTEMA' ? conv.fromPhone : conv.toPhone) ||
     '—';
@@ -588,6 +768,30 @@ export const Messages: React.FC = () => {
 
   const convPhone = (conv: Conversation) =>
     conv.contactPhone || (conv.fromPhone !== 'SISTEMA' ? conv.fromPhone : conv.toPhone) || '';
+
+  /** Conversas de uma coluna do Kanban (Pago: só os últimos 7 dias; funil: urgentes no topo). */
+  const columnConversations = (stage: string): Conversation[] => {
+    const list = (conversations ?? []).filter(c => {
+      if (stageOf(c) !== stage) return false;
+      if (stage === 'Pago') return !!c.tagChangedRecently;
+      return true;
+    });
+    if (board !== 'funil') return list;
+    return [...list].sort((a, b) => {
+      const wa = waitingMinutes(a, nowMs);
+      const wb = waitingMinutes(b, nowMs);
+      if (wa !== null && wb !== null) return wb - wa;   // espera mais longa primeiro
+      if (wa !== null) return -1;
+      if (wb !== null) return 1;
+      return (parseDate(b.lastMessageAt)?.getTime() ?? 0) - (parseDate(a.lastMessageAt)?.getTime() ?? 0);
+    });
+  };
+
+  const openRegisterCustomer = (conv: Conversation) => {
+    const params = new URLSearchParams({ novo: '1', phone: convPhone(conv) });
+    if (conv.profileName) params.set('name', conv.profileName);
+    navigate(`/customers?${params.toString()}`);
+  };
 
   // ── Shared ChatPanel props ────────────────────────────────────────────────
   // Collected here so both the list-mode panel and kanban modal share them.
@@ -609,6 +813,11 @@ export const Messages: React.FC = () => {
     sendIsPending: sendMutation.isPending,
     displayName,
     activeTag,
+    menuStages,
+    onRegisterCustomer:
+      canRegisterCustomer && selectedConversation && !selectedConversation.customerId && convPhone(selectedConversation)
+        ? () => openRegisterCustomer(selectedConversation)
+        : undefined,
   };
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -616,13 +825,31 @@ export const Messages: React.FC = () => {
     <div className="flex flex-col h-[calc(100vh-80px)] space-y-4 overflow-hidden">
 
       {/* ── Page header + stats bar ── */}
-      <div className="flex-shrink-0 flex items-start justify-between gap-4">
+      <div className="flex-shrink-0 flex items-start justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-3xl font-bold text-gray-900">Mensagens</h1>
           <p className="text-gray-600 mt-1">Gerencie conversas com clientes via WhatsApp</p>
         </div>
 
-        <div className="flex items-center gap-3 flex-shrink-0 mt-1">
+        <div className="flex items-center gap-3 flex-wrap mt-1">
+          {/* Seletor de quadro (Kanban) — usuário só de cobrança vê apenas o quadro Cobrança */}
+          {viewMode === 'kanban' && !billingOnly && (
+            <div className="flex items-center bg-white border border-gray-300 rounded-lg p-1 gap-0.5 shadow-sm" role="tablist" aria-label="Quadro do Kanban">
+              {([['funil', 'Funil de vendas'], ['cobranca', 'Cobrança']] as [Board, string][]).map(([b, label]) => (
+                <button
+                  key={b}
+                  role="tab"
+                  aria-selected={board === b}
+                  onClick={() => switchBoard(b)}
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                    board === b ? 'bg-primary text-white shadow-sm' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           {/* Stats today */}
           {stats && (
             <>
@@ -696,14 +923,22 @@ export const Messages: React.FC = () => {
                   className="input-base pl-9 w-full text-sm"
                 />
               </div>
+              <label className="flex items-center gap-2 text-xs text-gray-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={adsOnly}
+                  onChange={e => setAdsOnly(e.target.checked)}
+                  className="rounded border-gray-300 text-primary focus:ring-primary"
+                />
+                <FiZap size={12} className="text-fuchsia-600" /> Veio de anúncio
+              </label>
             </div>
 
             {/* ── Tag tabs ── */}
             <div className="flex-shrink-0 flex gap-0 overflow-x-auto border-b border-gray-200 bg-gray-50">
-              {TABS.map(tab => {
-                const tagVal = TAGS.find(t => t.label === tab)?.value ?? 'none';
+              {TABS.map(({ value: tab, label }) => {
                 const count  = tab !== TAB_ALL && stats?.inboundByTag
-                  ? (stats.inboundByTag[tagVal] ?? 0)
+                  ? (stats.inboundByTag[tab] ?? 0)
                   : 0;
                 const isActive = activeTab === tab;
                 return (
@@ -716,7 +951,7 @@ export const Messages: React.FC = () => {
                         : 'border-transparent text-gray-500 hover:text-gray-700 hover:bg-gray-100'
                     }`}
                   >
-                    {tab}
+                    {label}
                     {count > 0 && (
                       <span className="bg-red-500 text-white text-xs rounded-full min-w-[16px] h-4 flex items-center justify-center px-1 leading-none">
                         {count}
@@ -749,12 +984,15 @@ export const Messages: React.FC = () => {
                         <div className="flex-1 min-w-0">
                           <p className="font-medium text-gray-900 truncate text-sm">{displayName(conv)}</p>
                           <p className="text-xs text-gray-500 truncate mt-0.5">{conv.lastMessage || '—'}</p>
+                          {conv.adArrivedAt && (
+                            <div className="mt-1 max-w-full"><AdBadge conv={conv} compact /></div>
+                          )}
                         </div>
                         <div className="flex-shrink-0 flex flex-col items-end gap-1">
                           <span className="text-xs text-gray-400">{formatRelativeTime(conv.lastMessageAt)}</span>
                           {activeTag(conv) && (
-                            <span className={`text-xs px-1.5 py-0.5 rounded-full font-medium ${tagColor(conv.conversationTag)}`}>
-                              {conv.conversationTag}
+                            <span className={`text-xs px-1.5 py-0.5 rounded-full font-medium ${tagColor(stageOf(conv))}`}>
+                              {tagLabel(stageOf(conv))}
                             </span>
                           )}
                         </div>
@@ -787,64 +1025,146 @@ export const Messages: React.FC = () => {
       {/* ── KANBAN MODE ── */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
       {viewMode === 'kanban' && (
-        <div className="flex-1 min-h-0 flex gap-6 overflow-x-auto pb-4">
-          {KANBAN_COLUMNS.map(col => {
-            const colConvs = (conversations ?? []).filter(c => {
-              const tag = c.conversationTag || 'none';
-              return col.value === 'none' ? tag === 'none' : tag === col.value;
-            });
-            const isOver = dragOverCol === col.value;
+        <div className="flex-1 min-h-0 flex flex-col gap-3">
+          {/* Linha-resumo do Funil: leads de anúncio na semana e quantos fecharam */}
+          {board === 'funil' && funnelSummary && (
+            <div className="flex-shrink-0 flex items-center gap-4 flex-wrap text-sm bg-white border border-gray-200 rounded-lg px-4 py-2 shadow-sm">
+              <span className="flex items-center gap-1.5 text-gray-700">
+                <FiZap size={14} className="text-fuchsia-600" />
+                Leads de anúncio nesta semana: <strong className="text-gray-900">{funnelSummary.leads}</strong>
+              </span>
+              <span className="text-gray-300">|</span>
+              <span className="text-gray-700">
+                Fecharam: <strong className="text-teal-700">{funnelSummary.closed}</strong>
+                {funnelSummary.leads > 0 && (
+                  <span className="text-gray-500"> ({Math.round((funnelSummary.closed / funnelSummary.leads) * 100)}%)</span>
+                )}
+              </span>
+            </div>
+          )}
 
-            return (
-              <div
-                key={col.value}
-                className={`flex-shrink-0 w-[300px] flex flex-col rounded-xl border-2 transition-colors ${
-                  isOver ? 'border-primary bg-primary bg-opacity-5' : `border ${col.header}`
-                }`}
-                style={{ minHeight: '520px' }}
-                onDragOver={e => handleDragOver(e, col.value)}
-                onDragLeave={() => setDragOverCol(null)}
-                onDrop={() => handleDrop(col.value)}
-              >
-                {/* Column header */}
-                <div className={`flex-shrink-0 flex items-center justify-between px-3 py-2.5 rounded-t-xl border-b ${col.header}`}>
-                  <span className={`text-xs font-semibold uppercase tracking-wide ${col.color}`}>
-                    {col.label}
-                  </span>
-                  <span className="text-xs font-bold text-gray-500 bg-white rounded-full px-2 py-0.5 border border-gray-200">
-                    {colConvs.length}
-                  </span>
-                </div>
+          <div className="flex-1 min-h-0 flex gap-4 overflow-x-auto pb-4">
+            {boardStages(board).map(col => {
+              const colConvs = columnConversations(col.value);
+              const isOver = dragOverCol === col.value;
 
-                {/* Cards (scrollable) */}
-                <div className="flex-1 overflow-y-auto p-2 space-y-2">
-                  {colConvs.length === 0 ? (
-                    <p className="text-center text-gray-400 text-xs py-6">Nenhuma conversa</p>
-                  ) : colConvs.map(conv => (
-                    <div
-                      key={conv.id}
-                      draggable
-                      onDragStart={() => handleDragStart(conv)}
-                      onDragEnd={handleDragEnd}
-                      onClick={() => setSelectedConversation(conv)}
-                      className="bg-white rounded-lg border border-gray-200 p-4 shadow-sm cursor-pointer hover:shadow-md hover:border-primary transition-all select-none"
+              return (
+                <div
+                  key={col.value}
+                  className={`flex-1 min-w-[260px] max-w-[360px] flex flex-col rounded-xl border-2 transition-colors ${
+                    isOver ? 'border-primary bg-primary bg-opacity-5' : `border ${col.header}`
+                  }`}
+                  style={{ minHeight: '520px' }}
+                  onDragOver={e => handleDragOver(e, col.value)}
+                  onDragLeave={() => setDragOverCol(null)}
+                  onDrop={() => handleDrop(col.value)}
+                >
+                  {/* Column header */}
+                  <div className={`flex-shrink-0 flex items-center justify-between px-3 py-2.5 rounded-t-xl border-b ${col.header}`}>
+                    <span className={`text-xs font-semibold uppercase tracking-wide px-2 py-0.5 rounded-full ${col.color}`}>
+                      {col.label}
+                    </span>
+                    <span
+                      className="text-xs font-bold text-gray-500 bg-white rounded-full px-2 py-0.5 border border-gray-200"
+                      title={col.value === 'Pago' ? 'Pagos nos últimos 7 dias' : undefined}
                     >
-                      <div className="flex items-start justify-between gap-1 mb-1.5">
-                        <p className="font-medium text-gray-900 text-sm truncate flex-1">{displayName(conv)}</p>
-                        <span className="text-xs text-gray-400 flex-shrink-0">{formatRelativeTime(conv.lastMessageAt)}</span>
+                      {colConvs.length}
+                    </span>
+                  </div>
+                  {col.value === 'Pago' && (
+                    <p className="px-3 pt-1.5 text-[11px] text-gray-400">Últimos 7 dias — os anteriores seguem na lista e na busca.</p>
+                  )}
+
+                  {/* Cards (scrollable) */}
+                  <div className="flex-1 overflow-y-auto p-2 space-y-2">
+                    {colConvs.length === 0 ? (
+                      <p className="text-center text-gray-400 text-xs py-6">Nenhuma conversa</p>
+                    ) : colConvs.map(conv => (
+                      <div
+                        key={conv.id}
+                        draggable
+                        onDragStart={() => handleDragStart(conv)}
+                        onDragEnd={handleDragEnd}
+                        onClick={() => setSelectedConversation(conv)}
+                        className="bg-white rounded-lg border border-gray-200 p-3 shadow-sm cursor-pointer hover:shadow-md hover:border-primary transition-all select-none space-y-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-1">
+                          <p className="font-medium text-gray-900 text-sm truncate flex-1">{displayName(conv)}</p>
+                          <span className="text-xs text-gray-400 flex-shrink-0">{formatRelativeTime(conv.lastMessageAt)}</span>
+                        </div>
+                        <p className="text-xs text-gray-500 truncate">{conv.lastMessage || '—'}</p>
+
+                        {(conv.adArrivedAt || board === 'funil') && (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {conv.adArrivedAt && <AdBadge conv={conv} compact />}
+                            {board === 'funil' && <UrgencyBadge conv={conv} nowMs={nowMs} />}
+                          </div>
+                        )}
+
+                        {col.value === 'Fechou' && conv.closedSaleNumber && (
+                          <p className="text-xs font-medium text-teal-700">
+                            {conv.closedSaleNumber}
+                            {conv.closedSaleTotal != null && ` · ${BRL.format(conv.closedSaleTotal)}`}
+                          </p>
+                        )}
+                        {col.value === 'Perdido' && conv.lostReason && (
+                          <p className="text-xs text-slate-600 truncate" title={conv.lostReason}>Motivo: {conv.lostReason}</p>
+                        )}
                       </div>
-                      <p className="text-xs text-gray-500 truncate mb-2">{conv.lastMessage || '—'}</p>
-                      {conv.conversationTag && conv.conversationTag !== 'none' && (
-                        <span className={`inline-block text-xs px-2 py-0.5 rounded-full font-medium ${kanbanColor(conv.conversationTag)}`}>
-                          {conv.conversationTag}
-                        </span>
-                      )}
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* ── Motivo da perda (opcional) ── */}
+      {lostPrompt && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black bg-opacity-40 p-4">
+          <div className="bg-white rounded-xl shadow-xl w-full max-w-sm p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold text-gray-900">Mover para Perdido</h2>
+              <button onClick={() => setLostPrompt(null)} className="text-gray-400 hover:text-gray-600"><FiX size={20} /></button>
+            </div>
+            <div>
+              <p className="text-sm text-gray-600 mb-2">Motivo (opcional):</p>
+              <div className="flex flex-wrap gap-2 mb-3">
+                {LOST_REASONS.map(r => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setLostPrompt(p => p ? { ...p, reason: r } : p)}
+                    className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${
+                      lostPrompt.reason === r ? 'bg-primary text-white border-primary' : 'border-gray-300 text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    {r}
+                  </button>
+                ))}
               </div>
-            );
-          })}
+              <input
+                type="text"
+                maxLength={255}
+                placeholder="Ou escreva o motivo..."
+                value={lostPrompt.reason}
+                onChange={e => setLostPrompt(p => p ? { ...p, reason: e.target.value } : p)}
+                className="input-base w-full text-sm"
+                autoFocus
+              />
+            </div>
+            <div className="flex gap-3 justify-end">
+              <Button variant="secondary" onClick={() => setLostPrompt(null)}>Cancelar</Button>
+              <Button
+                variant="primary"
+                loading={tagMutation.isPending}
+                onClick={() => tagMutation.mutate({ phone: lostPrompt.phone, tag: 'Perdido', lostReason: lostPrompt.reason.trim() || null })}
+              >
+                Mover
+              </Button>
+            </div>
+          </div>
         </div>
       )}
 

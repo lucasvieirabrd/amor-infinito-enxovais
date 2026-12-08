@@ -4,8 +4,10 @@ import { normalizePhone } from '../utils/normalizePhone';
 import { db } from '../database';
 import { auditLogs } from '../database/schema';
 import { v4 as uuidv4 } from 'uuid';
+import { AdReferralService } from './ad-referral.service';
 
 const customerRepository = new CustomerRepository();
+const adReferralService = new AdReferralService();
 
 function formatCpf(digits: string): string {
   return digits.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4');
@@ -29,17 +31,32 @@ export class CustomerService {
       throw new AppError('Este telefone já está cadastrado para outro cliente', 400);
     }
 
+    const phone = normalizePhone(data.phone);
+
+    // Origem por anúncio (first touch): o contato que chegou por anúncio leva a
+    // origem para o cadastro do cliente.
+    const originAdReferralId = await adReferralService.findOriginId(phone);
+
     const formattedData = {
       ...data,
-      phone: normalizePhone(data.phone),
+      phone,
       cpf: formattedCpf,
       cep: (data.cep && data.cep !== '00000000') ? formatCep(data.cep) : null,
+      originAdReferralId,
     };
 
     const customer = await customerRepository.create(formattedData);
 
     if (!customer) {
       throw new AppError('Erro ao cadastrar cliente', 500);
+    }
+
+    if (originAdReferralId) {
+      try {
+        await adReferralService.linkCustomer(phone, (customer as any).id);
+      } catch (err: any) {
+        console.error('[customer.register] Falha ao ligar origem de anúncio:', err?.message);
+      }
     }
 
     return customer;

@@ -1,4 +1,5 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import api from '../../services/api';
 import { FiSearch, FiPlus, FiMapPin, FiEdit, FiTrash2, FiChevronLeft, FiChevronRight, FiGitMerge } from 'react-icons/fi';
@@ -101,6 +102,19 @@ export const Customers: React.FC = () => {
   const [removePhoto, setRemovePhoto] = useState(false);
 
   const ITEMS_PER_PAGE = 20;
+
+  // "Cadastrar cliente" vindo de Mensagens: /customers?novo=1&phone=...&name=...
+  // A origem do anúncio é ligada no backend pelo telefone ao salvar.
+  const [searchParams, setSearchParams] = useSearchParams();
+  useEffect(() => {
+    if (searchParams.get('novo') !== '1') return;
+    const phone = searchParams.get('phone') ?? '';
+    const name = searchParams.get('name') ?? '';
+    setEditingId(null);
+    setFormData({ ...(name ? { name } : {}), ...(phone ? { phone: displayPhone(phone) } : {}) });
+    setIsModalOpen(true);
+    setSearchParams({}, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   const { data: response, isLoading } = useQuery({
     queryKey: ['customers', search, page, statusFilter],

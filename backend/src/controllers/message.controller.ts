@@ -34,7 +34,7 @@ export class MessageController {
     });
 
     const { to, content, customerId } = sendSchema.parse(req.body);
-    const result = await messageService.sendMessage(to, content, customerId);
+    const result = await messageService.sendMessage(to, content, req.user!.id, customerId);
 
     return res.json(result);
   }
@@ -54,8 +54,11 @@ export class MessageController {
 
   async updateConversationTag(req: Request, res: Response) {
     const { phone } = req.params;
-    const { tag } = z.object({ tag: z.string().min(1) }).parse(req.body);
-    await messageService.updateConversationTag(phone, tag);
+    const { tag, lostReason } = z.object({
+      tag: z.string().min(1),
+      lostReason: z.string().max(255).optional().nullable(),
+    }).parse(req.body);
+    await messageService.updateConversationTag(phone, tag, req.user!.id, lostReason);
     return res.status(204).send();
   }
 
@@ -63,6 +66,11 @@ export class MessageController {
     const { phone } = req.params;
     await messageService.deleteConversation(phone);
     return res.status(204).send();
+  }
+
+  async getFunnelSummary(req: Request, res: Response) {
+    const summary = await messageService.getFunnelWeekSummary();
+    return res.json(summary);
   }
 
   async getStatsToday(req: Request, res: Response) {

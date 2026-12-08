@@ -47,6 +47,7 @@ export const customers = mysqlTable('customers', {
   inLegalProcess: boolean('in_legal_process').notNull().default(false),
   legalProcessAt: datetime('legal_process_at'),
   legalProcessBy: varchar('legal_process_by', { length: 36 }),
+  originAdReferralId: varchar('origin_ad_referral_id', { length: 36 }),
   createdAt: datetime('created_at').notNull().default(sql`CURRENT_TIMESTAMP`),
   updatedAt: datetime('updated_at').notNull().default(sql`CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`),
   deletedAt: datetime('deleted_at'),
@@ -141,6 +142,9 @@ export const messages = mysqlTable('messages', {
   notes: text('notes'),
   errorCode: varchar('error_code', { length: 10 }),
   errorMessage: text('error_message'),
+  // Preenchido só em envio manual pela tela de Mensagens (usuário logado).
+  // NULL = envio automático (régua, PIX, confirmações, cron). 'LEGADO' = manual anterior à coluna.
+  sentByUserId: varchar('sent_by_user_id', { length: 36 }),
   timestamp: datetime('timestamp').notNull(),
   createdAt: datetime('created_at').notNull().default(sql`CURRENT_TIMESTAMP`),
   updatedAt: datetime('updated_at').notNull().default(sql`CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`),
@@ -163,8 +167,34 @@ export const renegotiations = mysqlTable('renegotiations', {
 export const conversations = mysqlTable('conversations', {
   phone: varchar('phone', { length: 20 }).primaryKey(),
   tag: varchar('tag', { length: 50 }).notNull().default('none'),
+  tagChangedAt: datetime('tag_changed_at'),
+  lostReason: varchar('lost_reason', { length: 255 }),
+  closedSaleId: varchar('closed_sale_id', { length: 36 }),
   createdAt: datetime('created_at').notNull().default(sql`CURRENT_TIMESTAMP`),
   updatedAt: datetime('updated_at').notNull().default(sql`CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`),
+});
+
+// Chegadas via anúncio Click-to-WhatsApp (referral da Meta). Uma linha por chegada.
+// is_first_touch = 1 marca a origem do contato; a unicidade por telefone é garantida
+// no banco pela coluna gerada first_touch_phone + UNIQUE (não mapeada aqui).
+export const adReferrals = mysqlTable('ad_referrals', {
+  id: varchar('id', { length: 36 }).primaryKey(),
+  phone: varchar('phone', { length: 20 }).notNull(),
+  customerId: varchar('customer_id', { length: 36 }),
+  metaMessageId: varchar('meta_message_id', { length: 255 }).notNull().unique(),
+  sourceType: varchar('source_type', { length: 20 }).notNull(),
+  sourceId: varchar('source_id', { length: 64 }),
+  headline: varchar('headline', { length: 500 }),
+  body: text('body'),
+  sourceUrl: varchar('source_url', { length: 1000 }),
+  ctwaClid: varchar('ctwa_clid', { length: 255 }),
+  contactName: varchar('contact_name', { length: 255 }),
+  isFirstTouch: boolean('is_first_touch').notNull().default(false),
+  // 1 = o telefone já era de cliente cadastrado quando chegou pelo anúncio
+  wasCustomer: boolean('was_customer').notNull().default(false),
+  arrivedAt: datetime('arrived_at').notNull(),
+  createdAt: datetime('created_at').notNull().default(sql`CURRENT_TIMESTAMP`),
+  deletedAt: datetime('deleted_at'),
 });
 
 export const auditLogs = mysqlTable('audit_logs', {

@@ -5,8 +5,22 @@ import { generateSellerReportPdf, generateSellerReportExcel } from '../services/
 import { getDelinquencyScoreData, generateDelinquencyScorePdf, generateDelinquencyScoreExcel } from '../services/delinquencyScore.service';
 import { generateSalesItemsReportPdf } from '../services/salesItemsReport.service';
 import { generateMonthlySummaryPdf } from '../services/monthlySummary.service';
+import { AdReferralService } from '../services/ad-referral.service';
+
+const adReferralService = new AdReferralService();
 
 export class ReportController {
+  async getAdsReport(req: Request, res: Response) {
+    const { startDate, endDate } = z.object({
+      startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }).refine(d => d.startDate <= d.endDate, { message: 'Data inicial maior que a final' })
+      .parse(req.query);
+
+    const report = await adReferralService.getReport(startDate, endDate);
+    return res.json(report);
+  }
+
   async getCreditReport(req: Request, res: Response) {
     const schema = z.object({
       status: z.enum(['all', 'overdue', 'today', 'current', 'paid']).default('all'),

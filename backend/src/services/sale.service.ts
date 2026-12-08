@@ -5,6 +5,8 @@ import { ProductRepository } from '../repositories/product.repository';
 import { KitRepository } from '../repositories/kit.repository';
 import { DeliveryRepository } from '../repositories/delivery.repository';
 import { GoogleSheetsService } from '../integrations/googleSheets.service';
+import { CustomerRepository } from '../repositories/customer.repository';
+import { MessageService } from './message.service';
 import { AppError } from '../utils/AppError';
 import { v4 as uuidv4 } from 'uuid';
 import { addMonths } from 'date-fns';
@@ -15,6 +17,8 @@ const productRepository = new ProductRepository();
 const kitRepository = new KitRepository();
 const deliveryRepository = new DeliveryRepository();
 const googleSheetsService = new GoogleSheetsService();
+const customerRepository = new CustomerRepository();
+const messageService = new MessageService();
 
 export class SaleService {
   async register(data: any, userId: string) {
@@ -264,6 +268,14 @@ export class SaleService {
       } catch (err: any) {
         console.error('[sale] Erro ao criar entrega automática:', err?.message);
       }
+    }
+
+    // Funil de Vendas: conversa do cliente vai para "Fechou" (pós-commit, nunca falha a venda)
+    try {
+      const customer = await customerRepository.findById(customerId);
+      await messageService.onSaleRegistered(customer?.phone, result.saleId, result.saleNumber);
+    } catch (err: any) {
+      console.error('[sale] Erro ao atualizar funil de vendas:', err?.message);
     }
 
     return result;

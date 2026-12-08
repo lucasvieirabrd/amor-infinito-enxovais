@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { MessageRepository } from '../repositories/message.repository';
 import { CustomerRepository } from '../repositories/customer.repository';
 import { WhatsAppService } from '../integrations/whatsapp.service';
+import { AdReferralService } from '../services/ad-referral.service';
 import { notifyNewMessage } from '../websocket';
 import { normalizePhone } from '../utils/normalizePhone';
 import { db } from '../database';
@@ -14,6 +15,7 @@ dotenv.config();
 const messageRepository = new MessageRepository();
 const customerRepository = new CustomerRepository();
 const whatsAppService = new WhatsAppService();
+const adReferralService = new AdReferralService();
 
 // ─── PIX intent detection ─────────────────────────────────────────────────────
 
@@ -76,6 +78,12 @@ export class WebhookController {
         const contact = value.contacts?.[0];
         const phone = normalizePhone(msg.from);
 
+        // Idempotência: a Meta pode reenviar o mesmo evento — ignora message_id já gravado.
+        if (msg.id && await messageRepository.existsByMetaId(msg.id)) {
+          console.log(`[WEBHOOK] Evento duplicado ignorado (message_id=${msg.id})`);
+          return res.status(200).send('EVENT_RECEIVED');
+        }
+
         // Tentar vincular ao cliente pelo número de telefone
         const customer = await customerRepository.findByPhone(phone);
 
@@ -110,7 +118,33 @@ export class WebhookController {
           timestamp: new Date(parseInt(msg.timestamp) * 1000),
         };
 
-        const id = await messageRepository.create(messageData);
+        let id: string;
+        try {
+          id = await messageRepository.create(messageData);
+        } catch (err: any) {
+          // Corrida entre duas entregas do mesmo evento: UNIQUE(meta_message_id)
+          if (err?.errno === 1062) {
+            console.log(`[WEBHOOK] Evento duplicado ignorado na gravação (message_id=${msg.id})`);
+            return res.status(200).send('EVENT_RECEIVED');
+          }
+          throw err;
+        }
+
+        // Origem por anúncio (Click-to-WhatsApp): o referral só vem na 1ª mensagem após o clique.
+        if (msg.referral) {
+          try {
+            await adReferralService.handleInbound({
+              phone,
+              customerId: customer?.id || null,
+              metaMessageId: msg.id,
+              referral: msg.referral,
+              contactName: contact?.profile?.name ?? null,
+              arrivedAt: messageData.timestamp,
+            });
+          } catch (err: any) {
+            console.error('[WEBHOOK] Erro ao processar referral de anúncio:', { phone, messageId: msg.id, error: err?.message });
+          }
+        }
 
         // Notificar frontend via WebSocket em tempo real
         notifyNewMessage(phone, { id, ...messageData, customerName: customer?.name || contact?.profile?.name });

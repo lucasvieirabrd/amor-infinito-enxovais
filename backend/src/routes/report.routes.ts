@@ -11,6 +11,7 @@ reportRouter.use(ensureAuthenticated);
 
 reportRouter.get('/credit', ensureTabAccess('crediario'), reportController.getCreditReport);
 reportRouter.get('/sellers', ensureAuthorized(['admin']), reportController.getSellerReport);
+reportRouter.get('/ads', ensureAuthorized(['admin']), reportController.getAdsReport);
 reportRouter.get('/delinquency-score', ensureAuthorized(['admin']), reportController.getDelinquencyScore);
 reportRouter.get('/items-report/pdf', ensureAuthorized(['admin']), reportController.getItemsReport);
 reportRouter.get('/monthly-summary/pdf', ensureAuthorized(['admin']), reportController.getMonthlySummary);

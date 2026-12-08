@@ -84,21 +84,7 @@ export function setupCronJobs() {
     timezone: 'America/Sao_Paulo'
   });
 
-  // 00h00 do dia 1 de cada mês: resetar tag "Pago" → "none" em todas as conversas
-  cron.schedule('0 0 1 * *', async () => {
-    console.log('[CRON] Resetando tags "Pago" para "none" (dia 1 do mês)...');
-    try {
-      const result = await db.execute(sql`
-        UPDATE conversations
-        SET tag = 'none', updated_at = CURRENT_TIMESTAMP
-        WHERE tag = 'Pago'
-      `);
-      const affected = (result as any)[0]?.affectedRows ?? 0;
-      console.log(`[CRON] Reset concluído: ${affected} conversa(s) resetada(s).`);
-    } catch (error: any) {
-      console.error('[CRON] Erro ao resetar tags Pago:', error.message);
-    }
-  }, {
-    timezone: 'America/Sao_Paulo'
-  });
+  // Reset mensal "Pago" → "none" DESATIVADO: o quadro Cobrança do Kanban agora mostra
+  // só quem foi para Pago nos últimos 7 dias (conversations.tag_changed_at); os mais
+  // antigos saem do quadro sozinhos e continuam na lista/busca com a tag Pago.
 }

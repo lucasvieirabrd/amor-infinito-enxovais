@@ -3,11 +3,12 @@ import { useQuery } from '@tanstack/react-query';
 import api from '../../services/api';
 import {
   FiSearch, FiFilter, FiChevronLeft, FiChevronRight, FiEye, FiTrash2, FiAlertCircle, FiLoader,
-  FiDownload, FiFileText,
+  FiDownload, FiFileText, FiZap,
 } from 'react-icons/fi';
 import { Button, Card, Badge, Modal, Loading } from '../../components/ui';
 import { format, isToday, startOfMonth, endOfMonth } from 'date-fns';
 import { useAuth } from '../../hooks/useAuth';
+import { AdsReportModal } from './AdsReportModal';
 
 interface SaleItem {
   id: string;
@@ -85,6 +86,7 @@ export const SalesHistory: React.FC = () => {
   const [paymentFilter, setPaymentFilter] = useState<'all' | 'cash' | 'credit_card' | 'installment'>('all');
   const [originFilter, setOriginFilter] = useState<'all' | 'sales' | 'imported' | 'renegotiation'>('all');
   const [startDate, setStartDate] = useState('');
+  const [showAdsReport, setShowAdsReport] = useState(false);
   const [endDate, setEndDate] = useState('');
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
   const [showDetails, setShowDetails] = useState<boolean>(false);
@@ -617,6 +619,18 @@ export const SalesHistory: React.FC = () => {
               >
                 <FiFileText size={16} />
                 Relatório de Vendedores
+              </Button>
+            )}
+
+            {isAdmin && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setShowAdsReport(true)}
+                className="h-[44px] flex items-center gap-2"
+              >
+                <FiZap size={16} />
+                Relatório de Anúncios
               </Button>
             )}
           </div>
@@ -1692,6 +1706,8 @@ export const SalesHistory: React.FC = () => {
             </div>
           </div>
       </Modal>
+
+      {isAdmin && <AdsReportModal isOpen={showAdsReport} onClose={() => setShowAdsReport(false)} />}
     </div>
   );
 };
