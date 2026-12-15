@@ -42,6 +42,44 @@ export class InstallmentRepository {
       .orderBy(installments.dueDate);
   }
 
+  /**
+   * Lê a parcela travando a linha (SELECT ... FOR UPDATE). Use dentro de db.transaction:
+   * outra baixa/estorno na mesma parcela espera esta transação terminar.
+   */
+  async findByIdForUpdate(tx: any, id: string) {
+    const rows = await tx
+      .select()
+      .from(installments)
+      .where(and(eq(installments.id, id), isNull(installments.deletedAt)))
+      .limit(1)
+      .for('update');
+    return rows[0] as typeof installments.$inferSelect | undefined;
+  }
+
+  /**
+   * UPDATE condicional: só grava se a parcela ainda estiver no status e com o valor pago esperados.
+   * Retorna o número de linhas alteradas (0 = alguém mudou a parcela antes).
+   */
+  async updateIfUnchanged(
+    tx: any,
+    id: string,
+    expected: { status: string; paidAmount: string },
+    data: Record<string, unknown>,
+  ): Promise<number> {
+    const result = await tx
+      .update(installments)
+      .set({ ...data, updatedAt: new Date() })
+      .where(
+        and(
+          eq(installments.id, id),
+          isNull(installments.deletedAt),
+          eq(installments.status, expected.status as any),
+          eq(installments.paidAmount, expected.paidAmount),
+        ),
+      );
+    return Number((result as any)?.[0]?.affectedRows ?? 0);
+  }
+
   async update(id: string, data: any) {
     await db
       .update(installments)

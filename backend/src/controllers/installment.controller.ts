@@ -1,11 +1,17 @@
 import { Request, Response } from 'express';
-import { InstallmentService } from '../services/installment.service';
+import { InstallmentService, ExpectedInstallmentState } from '../services/installment.service';
 import { z } from 'zod';
 import { generateReceivablesPdf } from '../services/receivablesPdf.service';
 import { generatePaymentReceiptPdf } from '../services/paymentReceipt.service';
 import { AppError } from '../utils/AppError';
 
 const installmentService = new InstallmentService();
+
+/** Estado da parcela que o usuário estava vendo (trava contra baixa/estorno com tela desatualizada). */
+const expectedStateSchema = z.object({
+  status: z.enum(['pending', 'overdue', 'partial', 'paid']),
+  paidAmount: z.number().min(0),
+});
 
 export class InstallmentController {
   async getByCustomer(req: Request, res: Response) {
@@ -17,21 +23,24 @@ export class InstallmentController {
   async markAsPaid(req: Request, res: Response) {
     const { id } = req.params;
     const paidSchema = z.object({
-      paymentDate: z.string().optional().default(new Date().toISOString()),
+      // Sem data → o service usa hoje (America/Sao_Paulo).
+      paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}/, 'Data de pagamento inválida').optional(),
       paidAmount: z.number().positive('Valor pago deve ser positivo'),
+      expected: expectedStateSchema.optional(),
     });
 
     const data = paidSchema.parse(req.body);
     const userId = (req as any).user?.id;
-    const result = await installmentService.markAsPaid(id, data, userId);
+    const result = await installmentService.markAsPaid(id, data as Parameters<InstallmentService['markAsPaid']>[1], userId);
 
     return res.json(result);
   }
 
   async revertPayment(req: Request, res: Response) {
     const { id } = req.params;
+    const { expected } = z.object({ expected: expectedStateSchema.optional() }).parse(req.body ?? {});
     const userId = (req as any).user?.id;
-    const result = await installmentService.revertPayment(id, userId);
+    const result = await installmentService.revertPayment(id, userId, expected as ExpectedInstallmentState | undefined);
     return res.json(result);
   }
 

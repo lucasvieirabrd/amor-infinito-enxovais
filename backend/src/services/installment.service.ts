@@ -7,9 +7,61 @@ import { db } from '../database';
 import { v4 as uuidv4 } from 'uuid';
 import { SaleRepository } from '../repositories/sale.repository';
 import { eq } from 'drizzle-orm';
+import { format } from 'date-fns';
+import { notifyInstallmentUpdated } from '../websocket';
 
 const installmentRepository = new InstallmentRepository();
 const billingService = new BillingService();
+
+/** Estado da parcela que o usuário estava vendo na tela ao clicar em pagar/reverter. */
+export type ExpectedInstallmentState = {
+  status: 'pending' | 'overdue' | 'partial' | 'paid';
+  paidAmount: number;
+};
+
+const CONFLICT_GENERIC_MSG =
+  'Esta parcela foi alterada por outro usuário. A tela foi atualizada; confira antes de lançar de novo.';
+
+// "pending" e "overdue" são o mesmo estado para a baixa (a tela calcula "vencida" a partir de "pendente").
+function statusGroup(status: string) {
+  return status === 'pending' || status === 'overdue' ? 'open' : status;
+}
+
+function toCents(value: unknown) {
+  return Math.round(Number(value ?? 0) * 100);
+}
+
+function matchesExpected(row: { status: string; paidAmount: string | null }, expected: ExpectedInstallmentState) {
+  return statusGroup(row.status) === statusGroup(expected.status) && toCents(row.paidAmount) === toCents(expected.paidAmount);
+}
+
+function formatBRL(value: unknown) {
+  const [int, dec] = (Math.round(Number(value ?? 0) * 100) / 100).toFixed(2).split('.');
+  return `${int.replace(/\B(?=(\d{3})+(?!\d))/g, '.')},${dec}`;
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  pending: 'em aberto',
+  overdue: 'em aberto',
+  partial: 'parcial',
+  paid: 'paga',
+  canceled: 'cancelada',
+};
+
+function conflictError(row: { status: string; paidAmount: string | null }) {
+  const label = STATUS_LABEL[row.status] ?? row.status;
+  return new AppError(
+    `Esta parcela foi alterada por outro usuário (agora: ${label}, R$ ${formatBRL(row.paidAmount)} pago). ` +
+      'A tela foi atualizada; confira antes de lançar de novo.',
+    409,
+  );
+}
+
+/** Data de pagamento 'yyyy-MM-dd'. Sem data informada → hoje (processo roda em America/Sao_Paulo). */
+function resolvePaymentDate(input?: string) {
+  if (input && /^\d{4}-\d{2}-\d{2}/.test(input)) return input.slice(0, 10);
+  return format(new Date(), 'yyyy-MM-dd');
+}
 
 export class InstallmentService {
   async getByCustomer(customerId: string) {
@@ -43,71 +95,119 @@ export class InstallmentService {
     });
   }
 
-  async markAsPaid(id: string, data: { paymentDate: string; paidAmount: number }, userId?: string) {
-    const installment = await installmentRepository.findById(id);
-    if (!installment) {
-      throw new AppError('Parcela não encontrada', 404);
-    }
+  /**
+   * Baixa de parcela com trava contra concorrência:
+   *  - transação + SELECT ... FOR UPDATE (outra baixa/estorno na mesma parcela espera);
+   *  - se o usuário informou o estado que estava vendo (expected) e a parcela mudou → 409;
+   *  - UPDATE condicional (status + paid_amount lidos) e conferência das linhas alteradas;
+   *  - audit_log na mesma transação; WhatsApp e aviso às telas só depois do commit.
+   */
+  async markAsPaid(
+    id: string,
+    data: { paymentDate?: string; paidAmount: number; expected?: ExpectedInstallmentState },
+    userId?: string,
+  ) {
+    const paymentDate = resolvePaymentDate(data.paymentDate);
 
-    if (installment.status === 'paid') {
-      throw new AppError('Esta parcela já está paga', 400);
-    }
+    const result = await db.transaction(async (tx) => {
+      const installment = await installmentRepository.findByIdForUpdate(tx, id);
+      if (!installment) {
+        throw new AppError('Parcela não encontrada', 404);
+      }
 
-    const previousPaid = installment.status === 'partial' ? Number(installment.paidAmount) : 0;
-    const newPaidTotal = previousPaid + data.paidAmount;
-    const originalAmount = Number(installment.originalAmount);
-    const isFullyPaid = newPaidTotal >= originalAmount;
+      if (data.expected && !matchesExpected(installment, data.expected)) {
+        throw conflictError(installment);
+      }
 
-    const updated = await installmentRepository.update(id, {
-      paymentDate: new Date(data.paymentDate + 'T12:00:00'),
-      paidAmount: newPaidTotal.toFixed(2),
-      status: isFullyPaid ? 'paid' : 'partial',
+      if (installment.status === 'paid') {
+        throw new AppError('Esta parcela já está paga', 400);
+      }
+
+      const previousPaid = installment.status === 'partial' ? Number(installment.paidAmount) : 0;
+      const newPaidTotal = previousPaid + data.paidAmount;
+      const originalAmount = Number(installment.originalAmount);
+      const isFullyPaid = newPaidTotal >= originalAmount;
+      const newStatus = isFullyPaid ? 'paid' : 'partial';
+
+      const affected = await installmentRepository.updateIfUnchanged(
+        tx,
+        id,
+        { status: installment.status, paidAmount: installment.paidAmount },
+        {
+          paymentDate: new Date(paymentDate + 'T12:00:00'),
+          paidAmount: newPaidTotal.toFixed(2),
+          status: newStatus,
+        },
+      );
+      if (affected !== 1) {
+        throw new AppError(CONFLICT_GENERIC_MSG, 409);
+      }
+
+      await tx.insert(auditLogs).values({
+        id: uuidv4(),
+        userId: userId ?? 'SYSTEM',
+        action: 'MARK_INSTALLMENT_PAID',
+        entityType: 'Installment',
+        entityId: id,
+        oldValue: { status: installment.status, paidAmount: installment.paidAmount },
+        newValue: { status: newStatus, paidAmount: newPaidTotal.toFixed(2), paymentDate },
+      });
+
+      return { installment, newPaidTotal, isFullyPaid };
     });
 
-    await db.insert(auditLogs).values({
-      id: uuidv4(),
-      userId: userId ?? 'SYSTEM',
-      action: 'MARK_INSTALLMENT_PAID',
-      entityType: 'Installment',
-      entityId: id,
-      oldValue: { status: installment.status, paidAmount: installment.paidAmount },
-      newValue: { status: isFullyPaid ? 'paid' : 'partial', paidAmount: newPaidTotal.toFixed(2), paymentDate: data.paymentDate },
-    });
+    // Daqui em diante a gravação já foi confirmada (commit).
+    const updated = await installmentRepository.findById(id);
+    notifyInstallmentUpdated({ installmentId: id, customerId: result.installment.customerId, action: 'paid' });
 
-    if (updated && isFullyPaid) {
-      await billingService.handlePostPaymentMessages(updated.customerId, installment.saleId, newPaidTotal);
+    if (updated && result.isFullyPaid) {
+      await billingService.handlePostPaymentMessages(updated.customerId, result.installment.saleId, result.newPaidTotal);
     }
 
     return updated;
   }
 
-  async revertPayment(id: string, userId?: string) {
-    const installment = await installmentRepository.findById(id);
-    if (!installment) {
-      throw new AppError('Parcela não encontrada', 404);
-    }
+  /** Estorno com a mesma trava da baixa (transação + FOR UPDATE + UPDATE condicional + 409). */
+  async revertPayment(id: string, userId?: string, expected?: ExpectedInstallmentState) {
+    const installment = await db.transaction(async (tx) => {
+      const current = await installmentRepository.findByIdForUpdate(tx, id);
+      if (!current) {
+        throw new AppError('Parcela não encontrada', 404);
+      }
 
-    if (installment.status !== 'paid' && installment.status !== 'partial') {
-      throw new AppError('Apenas parcelas pagas ou parciais podem ser revertidas', 400);
-    }
+      if (expected && !matchesExpected(current, expected)) {
+        throw conflictError(current);
+      }
 
-    const result = await installmentRepository.update(id, {
-      paymentDate: null,
-      paidAmount: '0.00',
-      status: 'pending',
+      if (current.status !== 'paid' && current.status !== 'partial') {
+        throw new AppError('Apenas parcelas pagas ou parciais podem ser revertidas', 400);
+      }
+
+      const affected = await installmentRepository.updateIfUnchanged(
+        tx,
+        id,
+        { status: current.status, paidAmount: current.paidAmount },
+        { paymentDate: null, paidAmount: '0.00', status: 'pending' },
+      );
+      if (affected !== 1) {
+        throw new AppError(CONFLICT_GENERIC_MSG, 409);
+      }
+
+      await tx.insert(auditLogs).values({
+        id: uuidv4(),
+        userId: userId ?? 'SYSTEM',
+        action: 'REVERT_INSTALLMENT_PAYMENT',
+        entityType: 'Installment',
+        entityId: id,
+        oldValue: { status: current.status, paidAmount: current.paidAmount, paymentDate: current.paymentDate },
+        newValue: { status: 'pending', paidAmount: '0.00', paymentDate: null },
+      });
+
+      return current;
     });
 
-    await db.insert(auditLogs).values({
-      id: uuidv4(),
-      userId: userId ?? 'SYSTEM',
-      action: 'REVERT_INSTALLMENT_PAYMENT',
-      entityType: 'Installment',
-      entityId: id,
-      oldValue: { status: installment.status, paidAmount: installment.paidAmount, paymentDate: installment.paymentDate },
-      newValue: { status: 'pending', paidAmount: '0.00', paymentDate: null },
-    });
-
-    return result;
+    notifyInstallmentUpdated({ installmentId: id, customerId: installment.customerId, action: 'reverted' });
+    return installmentRepository.findById(id);
   }
 
   async updateInstallment(id: string, data: { dueDate?: string; originalAmount?: number }, userId?: string) {

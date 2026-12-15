@@ -23,6 +23,11 @@ import {
 import { Button, Card, Badge, Modal, Input, Loading } from '../../components/ui';
 import { format, isBefore, startOfDay } from 'date-fns';
 import { useAuth } from '../../hooks/useAuth';
+import {
+  useInstallmentLiveUpdates,
+  refreshInstallmentQueries,
+  installmentConflictMessage,
+} from '../../hooks/useInstallmentLiveUpdates';
 
 interface Installment {
   id: string;
@@ -154,6 +159,8 @@ export const Installments: React.FC = () => {
   const [isRenegotiating, setIsRenegotiating] = useState(false);
 
   const queryClient = useQueryClient();
+  // Outro usuário deu baixa/estornou → recarrega sozinha.
+  useInstallmentLiveUpdates();
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
   const ITEMS_PER_PAGE = 15;
@@ -168,6 +175,7 @@ export const Installments: React.FC = () => {
       });
       return res.data as PaginatedResponse;
     },
+    refetchOnWindowFocus: true,
   });
 
   const { data: stats } = useQuery({
@@ -176,6 +184,7 @@ export const Installments: React.FC = () => {
       const res = await api.get('/installments/stats');
       return res.data as StatsResponse;
     },
+    refetchOnWindowFocus: true,
   });
 
   const { data: customerInstallments, isLoading: isLoadingInstallments } = useQuery({
@@ -186,6 +195,7 @@ export const Installments: React.FC = () => {
       return res.data as Installment[];
     },
     enabled: !!expandedCustomer,
+    refetchOnWindowFocus: true,
   });
 
   const { data: installmentHistory } = useQuery({
@@ -196,6 +206,7 @@ export const Installments: React.FC = () => {
       return res.data as InstallmentHistoryMap;
     },
     enabled: !!expandedCustomer,
+    refetchOnWindowFocus: true,
   });
 
   const { data: customerSuggestions } = useQuery({
@@ -213,10 +224,12 @@ export const Installments: React.FC = () => {
   // ── Mutations ──────────────────────────────────────────────────────────────
 
   const payMutation = useMutation({
-    mutationFn: (data: { id: string; paidAmount: number; paymentDate: string }) =>
-      api.post(`/installments/${data.id}/pay`, {
+    mutationFn: (data: { inst: Installment; paidAmount: number; paymentDate: string }) =>
+      api.post(`/installments/${data.inst.id}/pay`, {
         paidAmount: data.paidAmount,
         paymentDate: data.paymentDate,
+        // Estado que o usuário estava vendo: se a parcela mudou, o backend responde 409.
+        expected: { status: data.inst.status, paidAmount: Number(data.inst.paidAmount || 0) },
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['installments'] });
@@ -227,6 +240,14 @@ export const Installments: React.FC = () => {
       setSelectedInstallment(null);
     },
     onError: (err: any) => {
+      const conflict = installmentConflictMessage(err);
+      if (conflict) {
+        refreshInstallmentQueries(queryClient);
+        setIsPaymentModalOpen(false);
+        setSelectedInstallment(null);
+        alert(conflict);
+        return;
+      }
       alert(err.response?.data?.message || 'Erro ao registrar pagamento');
     },
   });
@@ -247,12 +268,24 @@ export const Installments: React.FC = () => {
   });
 
   const revertMutation = useMutation({
-    mutationFn: (id: string) => api.post(`/installments/${id}/revert`),
+    mutationFn: (inst: Installment) =>
+      api.post(`/installments/${inst.id}/revert`, {
+        expected: { status: inst.status, paidAmount: Number(inst.paidAmount || 0) },
+      }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['installments'] });
       queryClient.invalidateQueries({ queryKey: ['active-crediarios'] });
       queryClient.invalidateQueries({ queryKey: ['installments-stats'] });
       queryClient.invalidateQueries({ queryKey: ['installment-history'] });
+    },
+    onError: (err: any) => {
+      const conflict = installmentConflictMessage(err);
+      if (conflict) {
+        refreshInstallmentQueries(queryClient);
+        alert(conflict);
+        return;
+      }
+      alert(err.response?.data?.message || 'Erro ao reverter pagamento');
     },
   });
 
@@ -297,7 +330,7 @@ export const Installments: React.FC = () => {
   const handleConfirmPayment = (e: React.FormEvent) => {
     e.preventDefault();
     if (selectedInstallment) {
-      payMutation.mutate({ id: selectedInstallment.id, paidAmount, paymentDate });
+      payMutation.mutate({ inst: selectedInstallment, paidAmount, paymentDate });
     }
   };
 
@@ -945,7 +978,7 @@ export const Installments: React.FC = () => {
                                     )}
                                     {inst.status === 'paid' && (
                                       <Button
-                                        onClick={() => revertMutation.mutate(inst.id)}
+                                        onClick={() => revertMutation.mutate(inst)}
                                         variant="secondary"
                                         className="flex items-center gap-1 text-sm"
                                       >

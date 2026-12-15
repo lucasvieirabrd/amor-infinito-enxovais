@@ -54,3 +54,12 @@ export function notifyNewMessage(phone: string, message: any) {
 export function notifyMessageStatus(payload: { metaMessageId: string; status: string }) {
   if (io) io.emit('message_status', payload);
 }
+
+/** Avisa as telas de Crediário/Cobrança que uma parcela teve baixa ou estorno (elas recarregam sozinhas). */
+export function notifyInstallmentUpdated(payload: { installmentId: string; customerId: string; action: 'paid' | 'reverted' }) {
+  try {
+    if (io) io.emit('installment_updated', payload);
+  } catch (err) {
+    console.error('[WS] notifyInstallmentUpdated falhou:', err);
+  }
+}

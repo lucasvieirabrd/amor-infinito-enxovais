@@ -19,6 +19,11 @@ import {
 } from 'react-icons/fi';
 import { Button, Card, Badge, Modal, Input, Loading } from '../../components/ui';
 import { format, isBefore, startOfDay } from 'date-fns';
+import {
+  useInstallmentLiveUpdates,
+  refreshInstallmentQueries,
+  installmentConflictMessage,
+} from '../../hooks/useInstallmentLiveUpdates';
 
 // ── interfaces ───────────────────────────────────────────
 interface BillingRecord {
@@ -95,6 +100,8 @@ export const Billing: React.FC = () => {
 
   const [exportingPdf, setExportingPdf] = useState(false);
   const queryClient = useQueryClient();
+  // Outro usuário deu baixa/estornou → recarrega sozinha.
+  useInstallmentLiveUpdates();
 
   const handleExportPdf = async () => {
     setExportingPdf(true);
@@ -122,6 +129,7 @@ export const Billing: React.FC = () => {
       const res = await api.get('/installments/billing');
       return res.data as BillingRecord[];
     },
+    refetchOnWindowFocus: true,
   });
 
   const { data: stats } = useQuery({
@@ -130,6 +138,7 @@ export const Billing: React.FC = () => {
       const res = await api.get('/installments/stats');
       return res.data as StatsResponse;
     },
+    refetchOnWindowFocus: true,
   });
 
   const { data: chargesPreview, isLoading: isLoadingPreview } = useQuery({
@@ -152,15 +161,30 @@ export const Billing: React.FC = () => {
 
   // ── mutations ────────────────────────────────────────────
   const payMutation = useMutation({
-    mutationFn: (data: { id: string; paidAmount: number; paymentDate: string }) =>
-      api.post(`/installments/${data.id}/pay`, { paidAmount: data.paidAmount, paymentDate: data.paymentDate }),
+    mutationFn: (data: { inst: BillingRecord; paidAmount: number; paymentDate: string }) =>
+      api.post(`/installments/${data.inst.id}/pay`, {
+        paidAmount: data.paidAmount,
+        paymentDate: data.paymentDate,
+        // Estado que o usuário estava vendo: se a parcela mudou, o backend responde 409.
+        expected: { status: data.inst.status, paidAmount: Number(data.inst.paidAmount || 0) },
+      }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['billing-records'] });
       queryClient.invalidateQueries({ queryKey: ['installments-stats'] });
       setIsPaymentModalOpen(false);
       setSelectedInstallment(null);
     },
-    onError: (err: any) => alert(err.response?.data?.message || 'Erro ao registrar pagamento'),
+    onError: (err: any) => {
+      const conflict = installmentConflictMessage(err);
+      if (conflict) {
+        refreshInstallmentQueries(queryClient);
+        setIsPaymentModalOpen(false);
+        setSelectedInstallment(null);
+        alert(conflict);
+        return;
+      }
+      alert(err.response?.data?.message || 'Erro ao registrar pagamento');
+    },
   });
 
   const editDateMutation = useMutation({
@@ -176,12 +200,23 @@ export const Billing: React.FC = () => {
   });
 
   const revertMutation = useMutation({
-    mutationFn: (id: string) => api.post(`/installments/${id}/revert`),
+    mutationFn: (inst: BillingRecord) =>
+      api.post(`/installments/${inst.id}/revert`, {
+        expected: { status: inst.status, paidAmount: Number(inst.paidAmount || 0) },
+      }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['billing-records'] });
       queryClient.invalidateQueries({ queryKey: ['installments-stats'] });
     },
-    onError: (err: any) => alert(err.response?.data?.message || 'Erro ao reverter pagamento'),
+    onError: (err: any) => {
+      const conflict = installmentConflictMessage(err);
+      if (conflict) {
+        refreshInstallmentQueries(queryClient);
+        alert(conflict);
+        return;
+      }
+      alert(err.response?.data?.message || 'Erro ao reverter pagamento');
+    },
   });
 
   const sendChargesMutation = useMutation({
@@ -205,7 +240,7 @@ export const Billing: React.FC = () => {
 
   const handleConfirmPayment = (e: React.FormEvent) => {
     e.preventDefault();
-    if (selectedInstallment) payMutation.mutate({ id: selectedInstallment.id, paidAmount, paymentDate });
+    if (selectedInstallment) payMutation.mutate({ inst: selectedInstallment, paidAmount, paymentDate });
   };
 
   const handleOpenEditDate = (inst: BillingRecord) => {
@@ -589,7 +624,7 @@ export const Billing: React.FC = () => {
                                       </Button>
                                     )}
                                     {inst.status === 'paid' && (
-                                      <Button onClick={() => revertMutation.mutate(inst.id)} variant="secondary" className="flex items-center gap-2">
+                                      <Button onClick={() => revertMutation.mutate(inst)} variant="secondary" className="flex items-center gap-2">
                                         <FiRotateCcw size={16} />
                                         Reverter
                                       </Button>
