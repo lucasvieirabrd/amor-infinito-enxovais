@@ -18,7 +18,7 @@ const FAKE_CUSTOMER = '00000000-0000-0000-0000-0000000000c1';
 const FAKE_SALE = '00000000-0000-0000-0000-0000000000a1';
 const TODAY = new Date().toISOString().slice(0, 10);
 
-type Outcome = { ok: true } | { ok: false; status: number; message: string };
+type Outcome = { ok: boolean; status?: number; message?: string };
 
 async function attempt(fn: () => Promise<unknown>): Promise<Outcome> {
   try {
